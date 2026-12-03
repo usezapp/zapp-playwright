@@ -1,0 +1,23 @@
+{
+  "name": "@zapp/playwright",
+  "version": "0.1.0",
+  "description": "Record Playwright tests as Zapp reports: video, steps, assertions, console and network on one timeline.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.js",
+    "./reporter": "./src/reporter.js"
+  },
+  "files": ["src", "skills"],
+  "engines": { "node": ">=20" },
+  "peerDependencies": {
+    "@playwright/test": ">=1.59.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
+  },
+  "scripts": {
+    "example": "bunx playwright test --config example/playwright.config.js",
+    "test": "node --test test/*.test.js"
+  },
+  "license": "MIT"
+}
