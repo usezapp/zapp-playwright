@@ -1,29 +1,49 @@
 ---
 name: zapp-proof
-description: Use after finishing a UI change, to prove it works with a recorded Playwright test uploaded to Zapp, and put the Zapp link in the pull request.
+description: Use after finishing a UI change, to prove it works in a real browser and leave a Zapp report (video, steps, console, network), then put the Zapp link in the pull request. Uses the zapp-browser MCP tools when available, else a recorded Playwright test.
 ---
 
 # Prove a UI change with Zapp
 
-The proof is a Playwright test run. The runner records the video, console, network and every assertion, and
-uploads them to Zapp. You never look at the page: you read one line per test.
+The proof is a Zapp report: a video of the flow with every step, assertion, console message and network request on
+one timeline. A reviewer opens the link and watches it.
 
-## Rules
+## With the `zapp-browser` MCP tools
 
-- **Do not read the DOM.** No page snapshots, screenshots, `page.content()`, accessibility trees, or files
-  under `test-results/` or `playwright-report/`. Those cost many tokens and are not needed.
-- **Write selectors from the source code you changed.** Prefer `getByTestId`. If the element you need has no
-  `data-testid`, add one in the component, then use it. Next, use `getByRole` with the exact label from the
-  source.
-- **Assert the outcome the change is for**, not only that a page loaded. The reviewer sees each `expect` with
-  pass or fail on the timeline, so name steps with `test.step('…')` in plain words.
+Use this path when the tools `start_session`, `click`, `expect`, `finish` and the others are available.
+
+1. Start the app, then `start_session({ url, title })`. The title says what is being proven.
+2. Before each step that is not obvious, `note({ text })` with the reason. Then act:
+   `navigate`, `click`, `fill`, `press`, `select`.
+3. Pick targets cheaply. Prefer `{ testId }` from the source you changed (add a `data-testid` if the element has
+   none), then `{ role, name }` with the exact label from the source. Call `snapshot()` only when you cannot tell
+   the target from the source; it returns a trimmed tree. Do not take screenshots unless the tree is not enough.
+4. Assert the outcome the change is for, not only that a page loaded: `expect({ target, visible })`,
+   `expect({ target, text })` or `expect({ url })`. Each is recorded with pass or fail.
+5. Never type real secrets with `fill`. The video shows typed text, except in password fields.
+6. `finish({ verdict, summary })`. Use `fail` if an expectation that matters failed, and say what failed in the
+   summary. Never retry an expectation with a weaker check just to make it pass.
+7. Put the returned `url` and the verdict at the top of the pull request description.
+
+If a tool says you are not signed in, tell the user to run `npx @zapp/playwright login`; do not look for tokens.
+On a mistake you cannot recover from, `cancel()` and start again. Stop after 3 failed sessions and report the
+failure with its link.
+
+## Without the MCP tools: a Playwright spec
+
+The runner records the video, console, network and every assertion, and uploads them to Zapp. You read one line
+per test.
+
+- **Do not read the DOM.** No page snapshots, screenshots, `page.content()`, accessibility trees, or files under
+  `test-results/` or `playwright-report/`.
+- **Write selectors from the source code you changed.** Prefer `getByTestId`. If the element has no
+  `data-testid`, add one in the component, then use it. Next, use `getByRole` with the exact label from the source.
+- **Assert the outcome the change is for.** Name steps with `test.step('…')` in plain words.
 - Import `test` and `expect` from `@zapp/playwright`, not from `@playwright/test`.
 
-## Steps
-
 1. Write or update one spec for the flow you changed, using `test.step` for each part of the flow.
-2. Run only that spec: `bunx playwright test path/to/flow.spec.ts`. `ZAPP_URL`, `ZAPP_TOKEN` and
-   `ZAPP_WORKSPACE` must be set.
+2. Run only that spec: `bunx playwright test path/to/flow.spec.ts`. The user must have run
+   `npx @zapp/playwright login`, or `ZAPP_URL`, `ZAPP_TOKEN` and `ZAPP_WORKSPACE` must be set.
 3. Read the output line: `PASS <test> <link>` or `FAIL <test> <link>` with the first error lines.
 4. On `FAIL`, fix the code or the selector **from the source and the error text only**. Stop after 3 failed
    runs and report the failure with its link, rather than weakening the assertions.

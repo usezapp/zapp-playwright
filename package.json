@@ -1,13 +1,19 @@
 {
   "name": "@zapp/playwright",
-  "version": "0.1.0",
-  "description": "Record Playwright tests as Zapp reports: video, steps, assertions, console and network on one timeline.",
+  "version": "0.2.0",
+  "description": "Prove changes with Zapp: Playwright tests and coding agents leave a report with video, steps, assertions, console and network on one timeline.",
   "type": "module",
-  "exports": {
-    ".": "./src/index.js",
-    "./reporter": "./src/reporter.js"
+  "bin": {
+    "zapp-playwright": "./src/cli.js"
   },
-  "files": ["src", "skills"],
+  "exports": {
+    ".": { "types": "./src/index.d.ts", "default": "./src/index.js" },
+    "./reporter": { "types": "./src/reporter.d.ts", "default": "./src/reporter.js" },
+    "./auth": { "types": "./src/auth.d.ts", "default": "./src/auth.js" },
+    "./mcp": { "types": "./src/mcp.d.ts", "default": "./src/mcp.js" },
+    "./package.json": "./package.json"
+  },
+  "files": ["src", "skills", "README.md"],
   "engines": { "node": ">=20" },
   "peerDependencies": {
     "@playwright/test": ">=1.59.0"
