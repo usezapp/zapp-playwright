@@ -319,14 +319,10 @@ impl Mcp {
     async fn finish(&mut self, verdict: &str, summary: &str) -> Result<Value, String> {
         let session = self.session.as_mut().ok_or("No session. Call start_session first.")?;
         let (url, token, workspace) = auth::resolve_config(env).await?.require()?;
-        let (captured_at, timezone) = if session.stopped.is_none() {
+        if session.stopped.is_none() {
             session.rec.mark(&format!("Verdict {}: {summary}", verdict.to_uppercase()), verdict == "fail");
-            let bits = session::environment_bits(&session.page, session.rec.started_at_ms).await;
             session.stop().await?;
-            bits
-        } else {
-            (String::new(), "UTC".to_owned())
-        };
+        }
         let recording = session.stopped.as_ref().ok_or("The session did not stop")?;
         let mut events = recording.events.clone();
         redact_filled(&mut events, &session.filled);
@@ -338,8 +334,8 @@ impl Mcp {
             lines.extend(recording.warnings.clone());
         }
         let environment = json!({
-            "capturedAt": captured_at, "url": recording.url, "os": os_name(), "osVersion": os_version(), "browser": "chromium",
-            "windowWidth": session.viewport.0, "windowHeight": session.viewport.1, "timezone": timezone,
+            "capturedAt": recording.captured_at, "url": recording.url, "os": os_name(), "osVersion": os_version(), "browser": "chromium",
+            "windowWidth": session.viewport.0, "windowHeight": session.viewport.1, "timezone": recording.timezone,
         });
         let summary_line = network_summary(&events);
         let report = Report {

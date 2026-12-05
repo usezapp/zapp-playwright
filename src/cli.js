@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // zapp-playwright: sign in to Zapp and run the MCP server for coding agents.
 
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
@@ -61,15 +61,21 @@ async function main([command, ...rest]) {
     }
     case 'mcp': {
       const binary = nativeBinary()
-      if (!binary) {
-        console.error(`zapp-playwright: native zapp-browser not found (build it with \`bun run build:native\`, or set ZAPP_BROWSER_BIN); using the Playwright-based MCP server, which needs Playwright's Chromium`)
+      const fallback = async (why) => {
+        console.error(`zapp-playwright: ${why}; using the Playwright-based MCP server, which needs Playwright's Chromium`)
         const { serve } = await import('./mcp.js')
         return serve()
       }
+      if (!binary) return fallback('native zapp-browser not found (build it with `bun run build:native`, or set ZAPP_BROWSER_BIN)')
+      // The native server records through ffmpeg: without it, the Node server is the one that can work.
+      if (spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status !== 0) return fallback('ffmpeg is not on the PATH, which native zapp-browser needs')
       const child = spawn(binary, [], { stdio: 'inherit' })
-      child.on('error', (error) => { console.error(`zapp-playwright: could not run ${binary}: ${error.message}`); process.exit(1) })
-      child.on('exit', (code, signal) => process.exit(code ?? (signal ? 1 : 0)))
-      return
+      // A signal to this process reaches the child, so it can close Chrome and ffmpeg before it exits.
+      for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal))
+      return new Promise((resolve) => {
+        child.on('error', (error) => resolve(fallback(`could not run ${binary} (${error.message})`)))
+        child.on('exit', (code, signal) => process.exit(code ?? (signal ? 1 : 0)))
+      })
     }
     default:
       console.log(HELP)

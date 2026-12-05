@@ -4,9 +4,12 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -55,6 +58,10 @@ struct Inner {
     events: Vec<Value>,
     warnings: Vec<String>,
     requests: HashMap<String, Pending>,
+    /// Response and ending events that arrived before their `requestWillBeSent` (each event type has its own channel).
+    early: HashMap<String, Early>,
+    /// Requests we do not record (data: URLs and the like), so their later events are dropped.
+    ignored: HashSet<String>,
     body_reads: usize,
 }
 
@@ -63,7 +70,37 @@ struct Pending {
     timestamp: f64,
     data: Value,
     details: Value,
+    ending: Option<Ending>,
 }
+
+#[derive(Default)]
+struct Early {
+    response: Option<(i64, Value)>,
+    ending: Option<Ending>,
+}
+
+enum Ending {
+    Finished { timestamp: f64, encoded_length: f64 },
+    Failed { timestamp: f64, text: String },
+}
+
+fn apply_response(request: &mut Pending, status: i64, response: Value) {
+    request.data["status"] = json!(status);
+    request.details["response"] = response;
+}
+
+/// A request is done once it has an ending and, unless it failed, its response.
+fn take_done(inner: &mut Inner, id: &str) -> Option<(Pending, Ending)> {
+    let request = inner.requests.get(id)?;
+    if request.ending.is_none() || (matches!(request.ending, Some(Ending::Finished { .. })) && request.details.get("response").is_none()) {
+        return None;
+    }
+    let mut request = inner.requests.remove(id)?;
+    let ending = request.ending.take()?;
+    Some((request, ending))
+}
+
+const MAX_EARLY: usize = 1000;
 
 /// Events on the session's clock. Cheap to clone.
 #[derive(Clone)]
@@ -71,12 +108,125 @@ pub struct Recorder {
     started: Instant,
     pub started_at_ms: u64,
     inner: Arc<Mutex<Inner>>,
+    /// Network completions still running (reading a response body), which `stop` waits for.
+    inflight: Arc<AtomicUsize>,
 }
 
 impl Recorder {
     fn new() -> Recorder {
         let started_at_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as u64);
-        Recorder { started: Instant::now(), started_at_ms, inner: Arc::default() }
+        Recorder { started: Instant::now(), started_at_ms, inner: Arc::default(), inflight: Arc::default() }
+    }
+
+    /// `pending` is None for requests that are not recorded.
+    fn request_sent(&self, page: &Page, id: String, pending: Option<Pending>) {
+        let done = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(mut pending) = pending else {
+                inner.early.remove(&id);
+                inner.ignored.insert(id);
+                return;
+            };
+            if let Some(early) = inner.early.remove(&id) {
+                if let Some((status, response)) = early.response {
+                    apply_response(&mut pending, status, response);
+                }
+                pending.ending = early.ending;
+            }
+            inner.requests.insert(id.clone(), pending);
+            take_done(&mut inner, &id)
+        };
+        if let Some((request, ending)) = done {
+            self.complete(page, id, request, ending);
+        }
+    }
+
+    fn request_response(&self, page: &Page, id: String, status: i64, response: Value) {
+        let done = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.ignored.contains(&id) {
+                return;
+            }
+            if let Some(request) = inner.requests.get_mut(&id) {
+                apply_response(request, status, response);
+            } else if inner.early.len() < MAX_EARLY {
+                inner.early.entry(id.clone()).or_default().response = Some((status, response));
+            }
+            take_done(&mut inner, &id)
+        };
+        if let Some((request, ending)) = done {
+            self.complete(page, id, request, ending);
+        }
+    }
+
+    fn request_ended(&self, page: &Page, id: String, ending: Ending) {
+        let done = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.ignored.contains(&id) {
+                return;
+            }
+            if let Some(request) = inner.requests.get_mut(&id) {
+                request.ending = Some(ending);
+            } else if inner.early.len() < MAX_EARLY {
+                inner.early.entry(id.clone()).or_default().ending = Some(ending);
+            }
+            take_done(&mut inner, &id)
+        };
+        if let Some((request, ending)) = done {
+            self.complete(page, id, request, ending);
+        }
+    }
+
+    /// Adds the finished request to the timeline. Reading the body runs in its own task, so one slow read does not hold
+    /// up the other requests.
+    fn complete(&self, page: &Page, id: String, mut request: Pending, ending: Ending) {
+        let (page, rec) = (page.clone(), self.clone());
+        rec.inflight.fetch_add(1, Ordering::SeqCst);
+        tokio::spawn(async move {
+            let timestamp = match &ending {
+                Ending::Finished { timestamp, .. } | Ending::Failed { timestamp, .. } => *timestamp,
+            };
+            request.data["durationMs"] = json!(((timestamp - request.timestamp) * 1000.0).round().max(0.0) as i64);
+            request.details["timing"] = json!({ "durationMs": request.data["durationMs"] });
+            match ending {
+                Ending::Failed { text, .. } => {
+                    request.data["failed"] = json!(true);
+                    request.details["failure"] = json!(clean_text(&text, 1024));
+                }
+                Ending::Finished { encoded_length, .. } => {
+                    let wanted = matches!(request.data["resourceType"].as_str(), Some("XHR" | "Fetch" | "Document"));
+                    if wanted && request.details.get("response").is_some() {
+                        if encoded_length > 65_536.0 {
+                            request.details["response"]["body"] = json!({ "state": "truncated" });
+                        } else {
+                            let read = {
+                                let mut inner = rec.inner.lock().unwrap();
+                                inner.body_reads += 1;
+                                inner.body_reads <= MAX_BODY_READS
+                            };
+                            if read {
+                                let reply = tokio::time::timeout(Duration::from_secs(5), page.execute(GetResponseBodyParams::new(id))).await;
+                                if let Ok(Ok(response)) = reply {
+                                    request.details["response"]["body"] = clean::body(Some(&response.result.body), response.result.base64_encoded);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            rec.add("network", "http.request", request.data, Some(request.details), request.at);
+            rec.inflight.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+
+    /// Waits (briefly) for requests that are still reading their body.
+    async fn settle(&self) {
+        for _ in 0..60 {
+            if self.inflight.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     pub fn offset(&self) -> u64 {
@@ -104,6 +254,9 @@ impl Recorder {
 
 /// What `src/record.js`'s `stop()` returns.
 pub struct Recording {
+    /// ISO timestamp of the start and the browser's IANA time zone, taken once when the session stops.
+    pub captured_at: String,
+    pub timezone: String,
     pub duration_ms: u64,
     pub url: Option<String>,
     pub events: Vec<Value>,
@@ -163,12 +316,11 @@ async fn capture(page: &Page, rec: &Recorder) -> Result<Vec<JoinHandle<()>>, Str
     .map_err(err)?;
 
     let mut sent = page.event_listener::<EventRequestWillBeSent>().await.map_err(err)?;
-    let log = rec.clone();
+    let (log, net_page) = (rec.clone(), page.clone());
     tasks.push(tokio::spawn(async move {
         while let Some(event) = sent.next().await {
-            let Some(url) = clean_url(&event.request.url) else { continue };
             let resource = serde_json::to_value(&event.r#type).unwrap_or(Value::Null);
-            let pending = Pending {
+            let pending = clean_url(&event.request.url).map(|url| Pending {
                 at: log.offset(),
                 timestamp: *event.timestamp.inner(),
                 data: json!({ "method": event.request.method, "url": url, "transport": "http", "resourceType": resource }),
@@ -176,71 +328,40 @@ async fn capture(page: &Page, rec: &Recorder) -> Result<Vec<JoinHandle<()>>, Str
                     "method": event.request.method, "url": url, "headers": clean_headers(event.request.headers.inner()),
                     "body": clean::body(post_body(&event.request).as_deref(), false),
                 } }),
-            };
-            log.inner.lock().unwrap().requests.insert(event.request_id.inner().clone(), pending);
+                ending: None,
+            });
+            log.request_sent(&net_page, event.request_id.inner().clone(), pending);
         }
     }));
 
     let mut received = page.event_listener::<EventResponseReceived>().await.map_err(err)?;
-    let log = rec.clone();
+    let (log, net_page) = (rec.clone(), page.clone());
     tasks.push(tokio::spawn(async move {
-        while let Some(event) = received.next().await {            if let Some(request) = log.inner.lock().unwrap().requests.get_mut(event.request_id.inner()) {
-                request.data["status"] = json!(event.response.status);
-                request.details["response"] = json!({
-                    "status": event.response.status, "statusText": clean_text(&event.response.status_text, 1024),
-                    "headers": clean_headers(event.response.headers.inner()), "contentType": clean_text(&event.response.mime_type, 1024),
-                    "body": { "state": "unavailable" },
-                });
-            }
+        while let Some(event) = received.next().await {
+            let response = json!({
+                "status": event.response.status, "statusText": clean_text(&event.response.status_text, 1024),
+                "headers": clean_headers(event.response.headers.inner()), "contentType": clean_text(&event.response.mime_type, 1024),
+                "body": { "state": "unavailable" },
+            });
+            log.request_response(&net_page, event.request_id.inner().clone(), event.response.status, response);
         }
     }));
 
     let mut finished = page.event_listener::<EventLoadingFinished>().await.map_err(err)?;
-    let (log, body_page) = (rec.clone(), page.clone());
+    let (log, net_page) = (rec.clone(), page.clone());
     tasks.push(tokio::spawn(async move {
         while let Some(event) = finished.next().await {
-            // Each event type has its own stream, so `loadingFinished` can be handled before the `responseReceived`
-            // that preceded it. Give the response a moment to land.
-            for _ in 0..20 {
-                let has_response = log.inner.lock().unwrap().requests.get(event.request_id.inner()).is_none_or(|request| request.details.get("response").is_some());
-                if has_response {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            let Some(mut request) = log.inner.lock().unwrap().requests.remove(event.request_id.inner()) else { continue };
-            request.data["durationMs"] = json!(((*event.timestamp.inner() - request.timestamp) * 1000.0).round().max(0.0) as i64);
-            request.details["timing"] = json!({ "durationMs": request.data["durationMs"] });
-            let wanted = matches!(request.data["resourceType"].as_str(), Some("XHR" | "Fetch" | "Document"));
-            if wanted && request.details.get("response").is_some() {
-                if event.encoded_data_length > 65_536.0 {
-                    request.details["response"]["body"] = json!({ "state": "truncated" });
-                } else {
-                    let read = {
-                        let mut inner = log.inner.lock().unwrap();
-                        inner.body_reads += 1;
-                        inner.body_reads <= MAX_BODY_READS
-                    };
-                    if read {
-                        if let Ok(response) = body_page.execute(GetResponseBodyParams::new(event.request_id.clone())).await {
-                            request.details["response"]["body"] = clean::body(Some(&response.result.body), response.result.base64_encoded);
-                        }
-                    }
-                }
-            }
-            log.add("network", "http.request", request.data, Some(request.details), request.at);
+            let ending = Ending::Finished { timestamp: *event.timestamp.inner(), encoded_length: event.encoded_data_length };
+            log.request_ended(&net_page, event.request_id.inner().clone(), ending);
         }
     }));
 
     let mut failed = page.event_listener::<EventLoadingFailed>().await.map_err(err)?;
-    let log = rec.clone();
+    let (log, net_page) = (rec.clone(), page.clone());
     tasks.push(tokio::spawn(async move {
-        while let Some(event) = failed.next().await {            let Some(mut request) = log.inner.lock().unwrap().requests.remove(event.request_id.inner()) else { continue };
-            request.data["durationMs"] = json!(((*event.timestamp.inner() - request.timestamp) * 1000.0).round().max(0.0) as i64);
-            request.details["timing"] = json!({ "durationMs": request.data["durationMs"] });
-            request.data["failed"] = json!(true);
-            request.details["failure"] = json!(clean_text(&event.error_text, 1024));
-            log.add("network", "http.request", request.data, Some(request.details), request.at);
+        while let Some(event) = failed.next().await {
+            let ending = Ending::Failed { timestamp: *event.timestamp.inner(), text: event.error_text.clone() };
+            log.request_ended(&net_page, event.request_id.inner().clone(), ending);
         }
     }));
     Ok(tasks)
@@ -255,18 +376,59 @@ async fn find_chrome() -> Result<PathBuf, String> {
         return Ok(path);
     }
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).ok_or("no home folder to keep a Chromium download in")?;
-    let dir = PathBuf::from(home).join(".cache").join("zapp").join("chromium");
-    std::fs::create_dir_all(&dir).map_err(err)?;
+    let cache = PathBuf::from(home).join(".cache").join("zapp");
+    let (dir, marker) = (cache.join("chromium"), cache.join("chromium").join(CHROMIUM_MARKER));
+    // The marker holds the executable's path inside the folder; it is written before the folder is moved into place.
+    let installed = |dir: &Path| std::fs::read_to_string(dir.join(CHROMIUM_MARKER)).ok().map(|relative| dir.join(relative.trim())).filter(|path| path.exists());
+    if marker.exists() {
+        if let Some(path) = installed(&dir) {
+            return Ok(path);
+        }
+    }
+    // Download into a folder of our own, then rename it into place: a half-finished download never looks installed, and
+    // two sessions downloading at once do not write into the same folder.
+    let temp = cache.join(format!("chromium-download-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).map_err(err)?;
     eprintln!("zapp-browser: no Chrome, Chromium or Edge found; downloading Chromium once into {} (this can take a minute)", dir.display());
-    let options = chromiumoxide::fetcher::BrowserFetcherOptions::builder().with_path(&dir).build().map_err(err)?;
-    let info = chromiumoxide::fetcher::BrowserFetcher::new(options).fetch().await.map_err(|e| format!("could not download Chromium: {e}"))?;
-    Ok(info.executable_path)
+    let result = async {
+        let options = chromiumoxide::fetcher::BrowserFetcherOptions::builder().with_path(&temp).build().map_err(err)?;
+        let info = chromiumoxide::fetcher::BrowserFetcher::new(options).fetch().await.map_err(|e| format!("could not download Chromium: {e}"))?;
+        let relative = info.executable_path.strip_prefix(&temp).map_err(err)?.to_owned();
+        std::fs::write(temp.join(CHROMIUM_MARKER), relative.to_string_lossy().as_bytes()).map_err(err)?;
+        Ok::<_, String>(())
+    }
+    .await;
+    let outcome = match result {
+        Ok(()) => match std::fs::rename(&temp, &dir) {
+            Ok(()) => installed(&dir).ok_or_else(|| "the downloaded Chromium has no executable".to_owned()),
+            // Someone else finished first.
+            Err(_) => installed(&dir).ok_or_else(|| format!("could not move the download into {}", dir.display())),
+        },
+        Err(error) => Err(error),
+    };
+    let _ = std::fs::remove_dir_all(&temp); // our own leftovers: a failed download, or the loser of a race
+    outcome
 }
+
+const CHROMIUM_MARKER: &str = ".zapp-executable";
 
 pub async fn ffmpeg_present() -> Result<(), String> {
     match tokio::process::Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().await {
         Ok(status) if status.success() => Ok(()),
         _ => Err("ffmpeg was not found on the PATH. It encodes the session video. Install it (macOS: `brew install ffmpeg`, Debian/Ubuntu: `sudo apt install ffmpeg`, Windows: `winget install ffmpeg`) and try again.".to_owned()),
+    }
+}
+
+/// Closes Chrome, and kills it if it does not leave in five seconds.
+async fn close_browser(browser: &mut Browser) {
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        let _ = browser.close().await;
+        let _ = browser.wait().await;
+    })
+    .await;
+    if closed.is_err() {
+        let _ = browser.kill().await;
     }
 }
 
@@ -301,7 +463,7 @@ impl Session {
         if std::env::var_os("ZAPP_HEADED").is_some_and(|value| !value.is_empty()) {
             config = config.with_head();
         }
-        let (browser, mut handler) = Browser::launch(config.build()?).await.map_err(|e| format!("could not start the browser: {e}"))?;
+        let (mut browser, mut handler) = Browser::launch(config.build()?).await.map_err(|e| format!("could not start the browser: {e}"))?;
         let mut tasks = vec![tokio::spawn(async move { while handler.next().await.is_some() {} })];
         let page = browser.new_page("about:blank").await.map_err(err)?;
 
@@ -310,30 +472,42 @@ impl Session {
 
         // Video: JPEG screencast frames into ffmpeg, timestamped by arrival, VP8 at about 1.5 Mbps.
         let video_path = dir.join("zapp.webm");
+        // ffmpeg's messages go to a file, so a full pipe can never stall it and a failure can be reported.
+        let log_path = dir.join("ffmpeg.log");
+        let log = std::fs::File::create(&log_path).map_err(err)?;
         let mut ffmpeg = tokio::process::Command::new("ffmpeg")
             .args(["-loglevel", "error", "-y", "-f", "image2pipe", "-use_wallclock_as_timestamps", "1", "-c:v", "mjpeg", "-i", "-"])
             .args(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "vp8", "-b:v", "1500k", "-qmin", "0", "-qmax", "50", "-crf", "8"])
-            .args(["-deadline", "realtime", "-speed", "8", "-fps_mode", "vfr"])
+            .args(["-deadline", "realtime", "-speed", "8"])
             .arg(&video_path)
             .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
             .kill_on_drop(true)
             .spawn()
             .map_err(err)?;
+        // An ffmpeg that cannot start (bad build, no vp8 encoder) exits at once: say why now, not at the end.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if let Ok(Some(status)) = ffmpeg.try_wait() {
+            let why = std::fs::read_to_string(&log_path).unwrap_or_default();
+            close_browser(&mut browser).await;
+            return Err(format!("ffmpeg stopped right after starting ({status}): {}", why.trim()));
+        }
         let ffmpeg_in = Arc::new(tokio::sync::Mutex::new(ffmpeg.stdin.take()));
         let last_frame: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
         let mut frames = page.event_listener::<EventScreencastFrame>().await.map_err(err)?;
         let (ack, sink, keep) = (page.clone(), ffmpeg_in.clone(), last_frame.clone());
         tasks.push(tokio::spawn(async move {
             while let Some(frame) = frames.next().await {
-                let _ = ack.execute(ScreencastFrameAckParams::new(frame.session_id)).await;
                 let data: &str = frame.data.as_ref();
-                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else { continue };
-                if let Some(stdin) = sink.lock().await.as_mut() {
-                    if stdin.write_all(&bytes).await.is_err() {
-                        break;
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
+                    if let Some(stdin) = sink.lock().await.as_mut() {
+                        let _ = stdin.write_all(&bytes).await;
                     }
+                    *keep.lock().unwrap() = Some(bytes);
                 }
-                *keep.lock().unwrap() = Some(bytes);
+                // Acknowledge after the frame is written, so Chrome slows down when ffmpeg cannot keep up.
+                let _ = ack.execute(ScreencastFrameAckParams::new(frame.session_id)).await;
             }
         }));
         page.execute(StartScreencastParams::builder().format(StartScreencastFormat::Jpeg).quality(80).max_width(width as i64).max_height(height as i64).build())
@@ -353,7 +527,11 @@ impl Session {
         }
         // ponytail: fixed hold like record.js, wait for the next frame if 1s proves too short or too long.
         tokio::time::sleep(Duration::from_secs(1)).await;
+        // Let responses that are still being read land before anything is called incomplete.
+        self.rec.settle().await;
         let url = self.page.url().await.ok().flatten().and_then(|url| clean_url(&url));
+        // Taken once here, so a retried `finish` reports the same values.
+        let (captured_at, timezone) = environment_bits(&self.page, self.rec.started_at_ms).await;
         let (events, warnings, duration_ms) = {
             let mut inner = self.rec.inner.lock().unwrap();
             let incomplete: Vec<(String, Pending)> = inner.requests.drain().collect();
@@ -376,24 +554,30 @@ impl Session {
             }
             let _ = stdin.shutdown().await;
         }
-        let status = tokio::time::timeout(Duration::from_secs(30), self.ffmpeg.wait()).await.map_err(|_| "ffmpeg did not finish".to_owned())?.map_err(err)?;
-        let _ = self.browser.close().await;
-        let _ = self.browser.wait().await;
+        let status = match tokio::time::timeout(Duration::from_secs(30), self.ffmpeg.wait()).await {
+            Ok(status) => status.map_err(err),
+            Err(_) => {
+                let _ = self.ffmpeg.kill().await;
+                Err("ffmpeg did not finish".to_owned())
+            }
+        };
+        close_browser(&mut self.browser).await;
         for task in self.tasks.drain(..) {
             task.abort();
         }
+        let status = status?;
         let size = std::fs::metadata(&self.video_path).map_or(0, |meta| meta.len());
         if !status.success() || size == 0 {
-            return Err("The video could not be encoded: ffmpeg produced no output (no frames were captured).".to_owned());
+            let why = std::fs::read_to_string(self.dir.join("ffmpeg.log")).unwrap_or_default();
+            return Err(format!("The video could not be encoded: ffmpeg produced no output (no frames were captured). {}", why.trim()));
         }
-        self.stopped = Some(Recording { duration_ms, url, events, warnings });
+        self.stopped = Some(Recording { captured_at, timezone, duration_ms, url, events, warnings });
         Ok(())
     }
 
     /// Throws everything away.
     pub async fn cancel(mut self) {
-        let _ = self.browser.close().await;
-        let _ = self.browser.wait().await;
+        close_browser(&mut self.browser).await;
         for task in self.tasks.drain(..) {
             task.abort();
         }
@@ -520,7 +704,9 @@ pub async fn press(page: &Page, key: &str) -> Result<(), String> {
         mask |= bit;
         definitions.push((bit, definition(canonical)?));
     }
-    let main_definition = definition(main)?;
+    // Shift with a plain character types the shifted character: Shift+a is "A", Shift+1 is "!".
+    let shifted = (mask & 0b1111 == 8).then(|| shifted_char(main)).flatten();
+    let main_definition = definition(shifted.as_deref().unwrap_or(main))?;
     let send = |kind: DispatchKeyEventType, def: &chromiumoxide::keys::KeyDefinition, modifiers: i64, text: Option<&str>| {
         let mut command = DispatchKeyEventParams::builder()
             .r#type(kind)
@@ -548,6 +734,18 @@ pub async fn press(page: &Page, key: &str) -> Result<(), String> {
         page.execute(send(DispatchKeyEventType::KeyUp, def, mask, None)?).await.map_err(err)?;
     }
     Ok(())
+}
+
+/// The character a US keyboard types for `key` with Shift held, when `key` is one plain character.
+fn shifted_char(key: &str) -> Option<String> {
+    let mut chars = key.chars();
+    let (first, None) = (chars.next()?, chars.next()) else { return None };
+    const PLAIN: &str = "`1234567890-=[]\\;',./";
+    const SHIFTED: &str = "~!@#$%^&*()_+{}|:\"<>?";
+    if first.is_ascii_lowercase() {
+        return Some(first.to_ascii_uppercase().to_string());
+    }
+    PLAIN.chars().position(|plain| plain == first).and_then(|index| SHIFTED.chars().nth(index)).map(String::from)
 }
 
 fn definition(key: &str) -> Result<&'static chromiumoxide::keys::KeyDefinition, String> {
@@ -641,4 +839,47 @@ pub fn temp_dir() -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join(format!("zapp-session-{}-{unique}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(err)?;
     Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending() -> Pending {
+        Pending { at: 0, timestamp: 1.0, data: json!({}), details: json!({ "request": {} }), ending: None }
+    }
+
+    #[test]
+    fn shift_types_the_shifted_character() {
+        assert_eq!(shifted_char("a").as_deref(), Some("A"));
+        assert_eq!(shifted_char("1").as_deref(), Some("!"));
+        assert_eq!(shifted_char("/").as_deref(), Some("?"));
+        assert_eq!(shifted_char("Enter"), None);
+        assert_eq!(shifted_char("A"), None);
+        assert!(definition("A").is_ok() && definition("!").is_ok());
+    }
+
+    #[test]
+    fn a_request_is_done_only_with_its_ending_and_its_response_whatever_the_event_order() {
+        // finished before the response
+        let mut inner = Inner::default();
+        let mut request = pending();
+        request.ending = Some(Ending::Finished { timestamp: 2.0, encoded_length: 2.0 });
+        inner.requests.insert("a".into(), request);
+        assert!(take_done(&mut inner, "a").is_none(), "still waiting for the response");
+        apply_response(inner.requests.get_mut("a").unwrap(), 200, json!({ "status": 200 }));
+        let (done, _) = take_done(&mut inner, "a").unwrap();
+        assert_eq!(done.data["status"], 200);
+        assert!(inner.requests.is_empty());
+
+        // a failure needs no response
+        let mut request = pending();
+        request.ending = Some(Ending::Failed { timestamp: 2.0, text: "net::ERR".into() });
+        inner.requests.insert("b".into(), request);
+        assert!(take_done(&mut inner, "b").is_some());
+
+        // no ending yet
+        inner.requests.insert("c".into(), pending());
+        assert!(take_done(&mut inner, "c").is_none());
+    }
 }

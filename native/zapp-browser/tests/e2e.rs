@@ -46,9 +46,36 @@ impl Client {
     }
 }
 
+/// The server under test, always headless, signed in to the fake Zapp.
+fn spawn_client(zapp: &str) -> Client {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zapp-browser"))
+        .env("ZAPP_URL", zapp).env("ZAPP_TOKEN", "zk_test").env("ZAPP_WORKSPACE", "w1").env("ZAPP_CONFIG_DIR", "/nonexistent")
+        .env_remove("ZAPP_HEADED")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
+    let (stdin, stdout) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
+    Client { child, stdin, stdout, next: 0 }
+}
+
+impl Client {
+    /// Asks the server to stop the way a terminal or a parent does, and waits for it to leave.
+    fn terminate(&mut self) -> bool {
+        let _ = Command::new("kill").arg("-TERM").arg(self.child.id().to_string()).status();
+        for _ in 0..150 {
+            if self.child.try_wait().unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        false
+    }
+}
+
 impl Drop for Client {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        // Stop it gracefully so a failed test does not leave Chrome running; kill it if it does not leave.
+        if !self.terminate() {
+            let _ = self.child.kill();
+        }
     }
 }
 
@@ -107,11 +134,7 @@ fn a_session_against_the_example_app_records_steps_and_uploads_once() {
         _ => (204, String::new()),
     });
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zapp-browser"))
-        .env("ZAPP_URL", &zapp.origin).env("ZAPP_TOKEN", "zk_test").env("ZAPP_WORKSPACE", "w1").env("ZAPP_CONFIG_DIR", "/nonexistent")
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
-    let (stdin, stdout) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
-    let mut client = Client { child, stdin, stdout, next: 0 };
+    let mut client = spawn_client(&zapp.origin);
 
     assert_eq!(client.request("tools/list", json!({}))["result"]["tools"].as_array().unwrap().len(), 12);
     let (error, started) = client.call("start_session", json!({ "url": base, "title": "Orders load" }));
@@ -196,6 +219,14 @@ fn a_session_against_the_example_app_records_steps_and_uploads_once() {
     let offsets: Vec<u64> = events.iter().map(|event| event["offsetMs"].as_u64().unwrap()).collect();
     assert!(offsets.windows(2).all(|pair| pair[0] <= pair[1]));
     assert_eq!(client.call("cancel", json!({})).1["cancelled"], false, "the session is over after finish");
+
+    // A terminate signal in the middle of a session closes Chrome and removes the session's folder.
+    let mut second = spawn_client(&zapp.origin);
+    assert!(!second.call("start_session", json!({ "url": "about:blank", "title": "Signal" })).0);
+    let prefix = format!("zapp-session-{}-", second.child.id());
+    assert!(std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix)));
+    assert!(second.terminate(), "the server did not exit on SIGTERM");
+    assert!(!std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix)), "the session folder was left behind");
 }
 
 /// Kills the child when the test ends, even when it fails.
