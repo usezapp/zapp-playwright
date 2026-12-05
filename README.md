@@ -61,11 +61,14 @@ args = ["@zapp/playwright", "mcp"]
 If you are not signed in, the tools answer: "Run `npx @zapp/playwright login` first". Set `ZAPP_HEADED=1` in the
 server's environment to watch the browser window.
 
-`zapp-playwright mcp` runs the native server `native/zapp-browser` (Rust, chromiumoxide) when it is built, else the
-Node server in `src/mcp.js` with Playwright's Chromium, and says so on stderr. The native server:
+`zapp-playwright mcp` runs the native server `native/zapp-browser` (Rust, chromiumoxide) when it is built and `ffmpeg`
+runs, else the Node server in `src/mcp.js` with Playwright's Chromium, and says why on stderr. Signals (Ctrl-C,
+SIGTERM, SIGHUP) reach the native server, which closes Chrome and ffmpeg and removes its temp folder. The native server:
 
 - Drives your installed Chrome, Chromium or Edge (set `CHROME` to pick one). If there is none, it downloads a
-  Chromium once into `~/.cache/zapp/chromium`.
+  Chromium once into `~/.cache/zapp/chromium` (downloaded into a temporary folder and renamed into place, so a
+  failed or concurrent download never leaves a half-installed browser). The downloader has no checksum support, so
+  the download is not verified beyond HTTPS; prefer an installed Chrome.
 - Records the page as WebM (VP8, about 1.5 Mbps): Chrome's screencast piped to `ffmpeg`. `start_session` fails with an
   install hint if `ffmpeg` is not on the PATH.
 - Reads the same `~/.config/zapp/credentials.json` as the CLI, refreshes tokens under the same lock file, and
