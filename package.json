@@ -22,6 +22,8 @@
     "@playwright/test": "1.65.2"
   },
   "scripts": {
+    "build:native": "cargo build --release --manifest-path native/zapp-browser/Cargo.toml",
+    "test:native": "cargo test --manifest-path native/zapp-browser/Cargo.toml",
     "example": "bunx playwright test --config example/playwright.config.js",
     "test": "node --test test/*.test.js"
   },

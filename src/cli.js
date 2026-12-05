@@ -1,8 +1,19 @@
 #!/usr/bin/env node
 // zapp-playwright: sign in to Zapp and run the MCP server for coding agents.
 
+import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { DEFAULT_URL, credentialsPath, fresh, login, logout, setWorkspace } from './auth.js'
+
+// The Rust MCP server: ZAPP_BROWSER_BIN, else the release build next to this package. ponytail: add a prebuilt
+// per-platform path here when the release pipeline ships binaries.
+function nativeBinary() {
+  const exe = process.platform === 'win32' ? 'zapp-browser.exe' : 'zapp-browser'
+  const built = fileURLToPath(new URL(`../native/zapp-browser/target/release/${exe}`, import.meta.url))
+  return [process.env.ZAPP_BROWSER_BIN, built].find((path) => path && existsSync(path))
+}
 
 const HELP = `zapp-playwright <command>
 
@@ -11,6 +22,7 @@ const HELP = `zapp-playwright <command>
   whoami                                      Show who and where you are signed in
   workspace [id]                              List your workspaces, or switch to one
   mcp                                         Run the MCP server (stdio) so an agent can record proof sessions
+                                              (native zapp-browser with your Chrome and ffmpeg when built; else Playwright's Chromium)
 
 ZAPP_URL, ZAPP_TOKEN and ZAPP_WORKSPACE override the stored sign-in (for CI).`
 
@@ -48,8 +60,16 @@ async function main([command, ...rest]) {
       return
     }
     case 'mcp': {
-      const { serve } = await import('./mcp.js')
-      return serve()
+      const binary = nativeBinary()
+      if (!binary) {
+        console.error(`zapp-playwright: native zapp-browser not found (build it with \`bun run build:native\`, or set ZAPP_BROWSER_BIN); using the Playwright-based MCP server, which needs Playwright's Chromium`)
+        const { serve } = await import('./mcp.js')
+        return serve()
+      }
+      const child = spawn(binary, [], { stdio: 'inherit' })
+      child.on('error', (error) => { console.error(`zapp-playwright: could not run ${binary}: ${error.message}`); process.exit(1) })
+      child.on('exit', (code, signal) => process.exit(code ?? (signal ? 1 : 0)))
+      return
     }
     default:
       console.log(HELP)
