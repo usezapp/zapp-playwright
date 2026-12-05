@@ -25,6 +25,9 @@ Use this path when the tools `start_session`, `click`, `expect`, `finish` and th
    summary. Never retry an expectation with a weaker check just to make it pass.
 7. Put the returned `url` and the verdict at the top of the pull request description.
 
+The tools drive the user's own Chrome and need `ffmpeg` on the PATH. If `start_session` says ffmpeg is missing, tell
+the user the install command it prints; do not install it yourself. `target` with `{ selector }` is CSS only.
+
 If a tool says you are not signed in, tell the user to run `npx @zapp/playwright login`; do not look for tokens.
 On a mistake you cannot recover from, `cancel()` and start again. Stop after 3 failed sessions and report the
 failure with its link.

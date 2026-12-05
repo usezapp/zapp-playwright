@@ -5,12 +5,13 @@ steps, assertions (pass or fail), console and network on one timeline, and a lin
 
 Two ways in:
 
-- **Agents (MCP):** Claude Code, Cursor, Codex and others drive a local Chromium through MCP tools and finish with a
+- **Agents (MCP):** Claude Code, Cursor, Codex and others drive your own Chrome through MCP tools and finish with a
   report link. You sign in once with your normal Zapp account.
 - **Playwright tests (reporter):** run a spec in CI or locally; each test uploads and prints one line.
 
-Requires Node 20+, `@playwright/test` 1.59 or newer (the Screencast API) and a Chromium install
-(`npx playwright install chromium`).
+Requires Node 20+. The reporter needs `@playwright/test` 1.59 or newer (the Screencast API) and a Chromium install
+(`npx playwright install chromium`). The agent path (the native `zapp-browser` server, below) needs no Playwright
+browsers: it uses an installed Chrome, Chromium or Edge, and `ffmpeg` on the PATH to encode the video.
 
 ## Quick start
 
@@ -59,6 +60,30 @@ args = ["@zapp/playwright", "mcp"]
 
 If you are not signed in, the tools answer: "Run `npx @zapp/playwright login` first". Set `ZAPP_HEADED=1` in the
 server's environment to watch the browser window.
+
+`zapp-playwright mcp` runs the native server `native/zapp-browser` (Rust, chromiumoxide) when it is built, else the
+Node server in `src/mcp.js` with Playwright's Chromium, and says so on stderr. The native server:
+
+- Drives your installed Chrome, Chromium or Edge (set `CHROME` to pick one). If there is none, it downloads a
+  Chromium once into `~/.cache/zapp/chromium`.
+- Records the page as WebM (VP8, about 1.5 Mbps): Chrome's screencast piped to `ffmpeg`. `start_session` fails with an
+  install hint if `ffmpeg` is not on the PATH.
+- Reads the same `~/.config/zapp/credentials.json` as the CLI, refreshes tokens under the same lock file, and
+  never sends the token to another origin. `ZAPP_URL`, `ZAPP_TOKEN` and `ZAPP_WORKSPACE` still override.
+- Differences from the Node server: no click and fill markers in the video; roles and accessible names follow the
+  common ARIA rules in a compact form (case-insensitive substring match); `selector` is CSS only; `snapshot` is its
+  own compact tree, not Playwright's; `press` shortcuts with Control or Meta only send the key events.
+
+Build it (needs a Rust toolchain; there is no release pipeline yet):
+
+```sh
+bun run build:native     # native/zapp-browser/target/release/zapp-browser
+bun run test:native      # unit tests, plus an end-to-end test that skips without Chrome, ffmpeg or node
+```
+
+Set `ZAPP_BROWSER_BIN` to run a binary from another place. Shipping it needs per-OS builds (macOS arm64 and x64,
+Linux x64 and arm64, Windows x64), published as optional npm packages per platform or downloaded on first run, and
+`src/cli.js` pointed at the installed binary.
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
