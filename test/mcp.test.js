@@ -1,0 +1,131 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { createServer } from 'node:net'
+import { createMcp, validate } from '../src/mcp.js'
+
+const config = { url: 'https://zapp.test', token: 'zk_test', workspace: 'w1' }
+const call = async (mcp, name, args = {}) => {
+  const response = await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+  const [content] = response.result.content
+  return { error: Boolean(response.result.isError), content, value: content.type === 'text' && !response.result.isError ? JSON.parse(content.text) : content.text }
+}
+
+test('tools/list names every tool with a schema', async () => {
+  const response = await createMcp().handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
+  assert.deepEqual(response.result.tools.map((tool) => tool.name), [
+    'start_session', 'navigate', 'click', 'fill', 'press', 'select', 'snapshot', 'screenshot', 'expect', 'note', 'finish', 'cancel',
+  ])
+  assert.ok(response.result.tools.every((tool) => tool.description && tool.inputSchema.type === 'object'))
+})
+
+test('initialize answers with the tools capability; notifications get no reply', async () => {
+  const mcp = createMcp()
+  const response = await mcp.handle({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-06-18' } })
+  assert.equal(response.result.protocolVersion, '2025-06-18')
+  assert.deepEqual(response.result.capabilities, { tools: {} })
+  assert.equal(await mcp.handle({ jsonrpc: '2.0', method: 'notifications/initialized' }), undefined)
+  assert.equal((await mcp.handle({ jsonrpc: '2.0', id: 2, method: 'nope' })).error.code, -32601)
+  assert.equal((await mcp.handle({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'nope' } })).error.code, -32602)
+})
+
+test('arguments are validated before a tool runs', async () => {
+  const mcp = createMcp({ getConfig: async () => config })
+  assert.match((await call(mcp, 'navigate')).value, /url is required/)
+  assert.match((await call(mcp, 'navigate', { url: 5 })).value, /url must be a string/)
+  assert.match((await call(mcp, 'click', { target: { testId: 'x', bogus: 1 } })).value, /target.bogus is not a known argument/)
+  assert.match((await call(mcp, 'finish', { verdict: 'maybe', summary: 's' })).value, /verdict must be one of pass, fail/)
+  assert.match((await call(mcp, 'start_session', { url: 'x', title: 't', viewport: { width: 'wide' } })).value, /viewport.width must be a number/)
+  assert.equal((await call(mcp, 'click', { target: { testId: 'x' } })).value, 'No session. Call start_session first.')
+  assert.equal(validate({ type: 'object', properties: {} }, 'x'), 'arguments must be an object')
+})
+
+test('start_session says to sign in when there is no sign-in, without opening a browser', async () => {
+  const mcp = createMcp({ getConfig: async () => ({}), launchBrowser: () => assert.fail('no browser') })
+  const result = await call(mcp, 'start_session', { url: 'http://x.test', title: 't' })
+  assert.ok(result.error)
+  assert.match(result.value, /Run `npx @zapp\/playwright login` first/)
+})
+
+async function freePort() {
+  const server = createServer()
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  await new Promise((resolve) => server.close(resolve))
+  return port
+}
+
+test('a session against the example app records steps and uploads once, without the typed value', async (context) => {
+  const port = await freePort()
+  const app = spawn(process.execPath, ['example/server.js'], { env: { ...process.env, PORT: String(port) }, stdio: 'ignore' })
+  context.after(() => app.kill())
+  const base = `http://127.0.0.1:${port}`
+  for (let tries = 0; ; tries++) {
+    try { await fetch(base); break } catch { if (tries > 50) throw new Error('example server did not start'); await new Promise((resolve) => setTimeout(resolve, 100)) }
+  }
+
+  const uploads = []
+  const mcp = createMcp({ getConfig: async () => config, upload: async (cfg, report) => { uploads.push({ cfg, report }); return 'https://zapp.test/s/e2e' } })
+  context.after(() => mcp.close())
+
+  assert.equal((await call(mcp, 'start_session', { url: base, title: 'Orders load' })).value.started, true)
+  assert.match((await call(mcp, 'start_session', { url: base, title: 'again' })).value, /already running/)
+  const snapshot = (await call(mcp, 'snapshot')).value
+  assert.match(snapshot.tree, /button "Load orders"/)
+  assert.ok(snapshot.testIds.some((item) => item.testId === 'load'))
+  assert.equal((await call(mcp, 'screenshot')).content.type, 'image')
+  await call(mcp, 'note', { text: 'Loading the orders list' })
+  assert.ok((await call(mcp, 'click', { target: { role: 'button', name: 'Load orders' } })).value.clicked)
+  assert.equal((await call(mcp, 'expect', { target: { testId: 'orders' }, text: '#1002 Grinder' })).value.pass, true)
+  const missing = (await call(mcp, 'expect', { target: { text: 'Nothing like this' }, visible: true })).value
+  assert.equal(missing.pass, false)
+  assert.ok(missing.message)
+  assert.equal((await call(mcp, 'expect', { url: '/nowhere' })).value.pass, false)
+  assert.match((await call(mcp, 'click', { target: { testId: 'absent' } })).value, /Timeout|waiting for/)
+
+  await call(mcp, 'navigate', { url: 'data:text/html,<label>Secret<input></label>' })
+  await call(mcp, 'fill', { target: { label: 'Secret' }, value: 'hunter2-password' })
+  await call(mcp, 'press', { key: 'Enter' })
+
+  const done = await call(mcp, 'finish', { verdict: 'pass', summary: 'Orders show up.' })
+  assert.deepEqual([done.value.url, done.value.verdict, done.value.assertions], ['https://zapp.test/s/e2e', 'pass', { passed: 1, failed: 2 }])
+  assert.match(done.value.summary, /writes: none/)
+
+  assert.equal(uploads.length, 1)
+  const { cfg, report } = uploads[0]
+  assert.deepEqual(cfg, config)
+  assert.equal(report.title, 'PASS · Orders load')
+  assert.ok(report.video.length > 0)
+  const steps = report.events.filter((event) => event.category === 'action').map((event) => [event.kind, event.data.targetLabel, event.data.failed])
+  assert.deepEqual(steps.slice(0, 5), [
+    ['action.api', `goto ${base}/`, false], // cleanText normalizes and redacts URLs
+    ['action.step', 'Note: Loading the orders list', false],
+    ['action.api', 'click getByRole("button", { name: "Load orders" })', false],
+    ['action.expect', 'expect getByTestId("orders") contains "#1002 Grinder"', false],
+    ['action.expect', 'expect getByText("Nothing like this") visible', true],
+  ])
+  assert.ok(steps.some(([kind, label, failed]) => kind === 'action.api' && label.startsWith('fill getByLabel("Secret")') && !failed))
+  assert.ok(steps.at(-1)[1].startsWith('Verdict PASS: Orders show up.'))
+  assert.ok(report.events.some((event) => event.category === 'network' && event.data.url.endsWith('/api/orders')))
+  assert.ok(report.events.some((event) => event.category === 'console' && event.data.message === 'loading orders'))
+  assert.ok(!JSON.stringify(report).includes('hunter2'))
+  assert.deepEqual(report.events.map((event) => event.offsetMs), report.events.map((event) => event.offsetMs).sort((a, b) => a - b))
+  assert.equal((await call(mcp, 'cancel')).value.cancelled, false, 'the session is over after finish')
+})
+
+test('the stdio server answers one JSON message per line', async () => {
+  const child = spawn(process.execPath, ['src/cli.js', 'mcp'], { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, ZAPP_CONFIG_DIR: '/nonexistent' } })
+  let out = ''
+  child.stdout.on('data', (chunk) => { out += chunk })
+  child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })}\n`)
+  child.stdin.write('not json\n')
+  child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })}\n`)
+  child.stdin.end()
+  await new Promise((resolve) => child.on('close', resolve))
+  const lines = out.trim().split('\n').map((line) => JSON.parse(line))
+  assert.equal(lines.length, 3)
+  const byId = (id) => lines.find((line) => line.id === id)
+  assert.equal(byId(1).result.serverInfo.name, 'zapp-browser')
+  assert.equal(byId(null).error.code, -32700)
+  assert.equal(byId(2).result.tools.length, 12)
+})

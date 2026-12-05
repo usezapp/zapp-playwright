@@ -21,4 +21,4 @@ createServer((request, response) => {
   }
   response.setHeader('Content-Type', 'text/html')
   response.end(page)
-}).listen(4173)
+}).listen(Number(process.env.PORT) || 4173)

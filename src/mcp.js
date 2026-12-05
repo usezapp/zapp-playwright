@@ -1,0 +1,302 @@
+// MCP server (JSON-RPC over stdio, one message per line) that lets a coding agent drive a local Chromium and leave
+// a Zapp report as proof. One session at a time. Written by hand: the protocol part is small, and it keeps the
+// package free of runtime dependencies.
+
+import { readFileSync } from 'node:fs'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { platform, release, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { requireConfig, resolveConfig } from './auth.js'
+import { cleanText, cleanUrl } from './clean.js'
+import { checkTarget, describeTarget, locatorFor } from './locator.js'
+import { upload as uploadReport, firstLines, networkSummary } from './reporter.js'
+
+const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+const PROTOCOL_VERSION = '2025-03-26'
+const ACTION_TIMEOUT_MS = 10_000
+const EXPECT_TIMEOUT_MS = 5000
+const SNAPSHOT_LINES = 250
+const SNAPSHOT_CHARS = 12_000
+
+const string = { type: 'string' }
+const target = {
+  type: 'object',
+  description: 'The element: exactly one of role (with optional name), testId, label, text or selector.',
+  properties: { role: string, name: string, testId: string, label: string, text: string, selector: string },
+}
+
+// name -> { description, schema, run(args, ctx) }. A schema is a small JSON Schema subset, checked by `validate`.
+const TOOLS = {
+  start_session: {
+    description: 'Start a browser and recording, and open url. Call first; one session at a time.',
+    schema: {
+      type: 'object', required: ['url', 'title'],
+      properties: {
+        url: { ...string, description: 'The page to open.' }, title: { ...string, description: 'What is being proven; becomes the report title.' },
+        viewport: { type: 'object', properties: { width: { type: 'number' }, height: { type: 'number' } }, description: 'Default 1280x720.' },
+      },
+    },
+    run: (args, ctx) => ctx.start(args),
+  },
+  navigate: {
+    description: 'Go to a URL.', schema: { type: 'object', required: ['url'], properties: { url: string } },
+    run: ({ url }, ctx) => ctx.step('action.api', `goto ${url}`, async (page) => { await page.goto(url); return { url: cleanUrl(page.url()) } }),
+  },
+  click: {
+    description: 'Click an element.', schema: { type: 'object', required: ['target'], properties: { target } },
+    run: ({ target: where }, ctx) => ctx.step('action.api', `click ${describeTarget(where)}`, async (page) => { await locatorFor(page, where).click(); return { clicked: true } }),
+  },
+  fill: {
+    description: 'Type into an input. The value is never recorded in the report data.',
+    schema: { type: 'object', required: ['target', 'value'], properties: { target, value: string } },
+    // The label has no value on purpose. Password inputs show dots in the video; other fields show the text.
+    run: ({ target: where, value }, ctx) => ctx.step('action.api', `fill ${describeTarget(where)} (value not recorded)`, async (page) => { await locatorFor(page, where).fill(value); return { filled: true } }),
+  },
+  press: {
+    description: 'Press a key, e.g. Enter or Control+A.', schema: { type: 'object', required: ['key'], properties: { key: string } },
+    run: ({ key }, ctx) => ctx.step('action.api', `press ${key}`, async (page) => { await page.keyboard.press(key); return { pressed: key } }),
+  },
+  select: {
+    description: 'Choose an option (by value or label) in a select.',
+    schema: { type: 'object', required: ['target', 'value'], properties: { target, value: string } },
+    run: ({ target: where, value }, ctx) => ctx.step('action.api', `select ${JSON.stringify(value)} in ${describeTarget(where)}`, async (page) => { await locatorFor(page, where).selectOption(value); return { selected: value } }),
+  },
+  snapshot: {
+    description: 'A compact accessibility tree of the page plus its data-testid elements, to pick targets with. Not recorded.',
+    schema: { type: 'object', properties: {} },
+    run: async (_args, ctx) => {
+      const { page } = ctx.session()
+      const lines = (await page.locator('body').ariaSnapshot()).split('\n')
+      let tree = lines.slice(0, SNAPSHOT_LINES).join('\n')
+      const cut = lines.length > SNAPSHOT_LINES || tree.length > SNAPSHOT_CHARS
+      tree = tree.slice(0, SNAPSHOT_CHARS) + (cut ? '\n… (trimmed)' : '')
+      const testIds = await page.evaluate(() => [...document.querySelectorAll('[data-testid]')].slice(0, 60).map((element) => ({
+        testId: element.getAttribute('data-testid'), tag: element.tagName.toLowerCase(), text: (element.innerText || element.value || '').trim().slice(0, 60),
+      })))
+      return { url: cleanUrl(page.url()), title: await page.title(), tree, testIds }
+    },
+  },
+  screenshot: {
+    description: 'A PNG screenshot of the page, for when the tree is not enough. Not recorded.', schema: { type: 'object', properties: {} },
+    run: async (_args, ctx) => ({ image: (await ctx.session().page.screenshot()).toString('base64') }),
+  },
+  expect: {
+    description: 'Check something and record it as a pass or fail assertion: target visible (true or false), target contains text, or the page url contains a string. Give one of visible, text, url.',
+    schema: { type: 'object', properties: { target, visible: { type: 'boolean' }, text: string, url: string } },
+    run: (args, ctx) => ctx.expect(args),
+  },
+  note: {
+    description: 'Say why you are doing the next step. Recorded as a step on the timeline.',
+    schema: { type: 'object', required: ['text'], properties: { text: string } },
+    run: ({ text }, ctx) => ctx.mark(`Note: ${text}`),
+  },
+  finish: {
+    description: 'Stop recording, upload to Zapp and return the report link. Give the verdict and a short summary.',
+    schema: { type: 'object', required: ['verdict', 'summary'], properties: { verdict: { type: 'string', enum: ['pass', 'fail'] }, summary: string } },
+    run: (args, ctx) => ctx.finish(args),
+  },
+  cancel: {
+    description: 'Throw the session away without uploading.', schema: { type: 'object', properties: {} },
+    run: (_args, ctx) => ctx.cancel(),
+  },
+}
+
+// Argument validation. Returns an error message, or null.
+export function validate(schema, value, path = '') {
+  const name = path || 'arguments'
+  if (schema.type === 'object') {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return `${name} must be an object`
+    for (const key of schema.required ?? []) if (value[key] === undefined) return `${path ? `${path}.` : ''}${key} is required`
+    for (const [key, child] of Object.entries(value)) {
+      const childSchema = schema.properties?.[key]
+      if (!childSchema) return `${path ? `${path}.` : ''}${key} is not a known argument`
+      const problem = validate(childSchema, child, path ? `${path}.${key}` : key)
+      if (problem) return problem
+    }
+    return null
+  }
+  if (typeof value !== schema.type || (schema.type === 'number' && !Number.isFinite(value))) return `${name} must be a ${schema.type}`
+  if (schema.enum && !schema.enum.includes(value)) return `${name} must be one of ${schema.enum.join(', ')}`
+  return null
+}
+
+const rpcError = (code, message) => Object.assign(new Error(message), { code })
+const text = (value) => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] })
+
+async function launch({ viewport }) {
+  const { chromium, expect } = await import('@playwright/test')
+  const browser = await chromium.launch({ headless: !process.env.ZAPP_HEADED })
+  const page = await (await browser.newContext({ viewport })).newPage()
+  return { browser, page, expect }
+}
+
+// `deps` lets tests replace the sign-in, the upload and the browser.
+export function createMcp({ getConfig = resolveConfig, upload = uploadReport, launchBrowser = launch } = {}) {
+  let current = null // the one session
+
+  const ctx = {
+    session() {
+      if (!current) throw new Error('No session. Call start_session first.')
+      if (current.stopped) throw new Error('The session is stopped, only finish (to retry the upload) or cancel work.')
+      return current
+    },
+
+    async start({ url, title, viewport = { width: 1280, height: 720 } }) {
+      if (current) throw new Error('A session is already running. Call finish or cancel first.')
+      requireConfig(await getConfig()) // fail before opening a browser
+      const dir = await mkdtemp(join(tmpdir(), 'zapp-session-'))
+      let launched
+      try {
+        launched = await launchBrowser({ viewport })
+        launched.page.setDefaultTimeout(ACTION_TIMEOUT_MS)
+        const { recordPage } = await import('./record.js')
+        const rec = await recordPage(launched.page, 'chromium', join(dir, 'zapp.webm'))
+        current = { ...launched, rec, dir, title, videoPath: join(dir, 'zapp.webm'), viewport, asserts: { passed: 0, failed: 0 } }
+      } catch (error) {
+        await launched?.browser.close().catch(() => {})
+        await rm(dir, { recursive: true, force: true })
+        throw error
+      }
+      return ctx.step('action.api', `goto ${url}`, async (page) => { await page.goto(url); return { started: true, url: cleanUrl(page.url()) } })
+    },
+
+    // Runs `fn(page)` and puts it on the timeline as an action, with the failure if it throws.
+    async step(kind, label, fn, type = 'pw:api') {
+      const session = ctx.session()
+      const at = session.rec.offset()
+      const started = Date.now()
+      const data = { type, targetLabel: cleanText(label, 300) }
+      try {
+        const result = await fn(session.page)
+        session.rec.add('action', kind, { ...data, durationMs: Date.now() - started, failed: false }, undefined, at)
+        return result
+      } catch (error) {
+        const message = firstLines(error.message, 3)
+        session.rec.add('action', kind, { ...data, durationMs: Date.now() - started, failed: true, message }, undefined, at)
+        throw new Error(message)
+      }
+    },
+
+    mark(label, failed = false) {
+      ctx.session().rec.add('action', 'action.step', { type: 'test.step', targetLabel: cleanText(label, 300), failed })
+      return { noted: true }
+    },
+
+    async expect({ target: where, visible, text: wanted, url }) {
+      const session = ctx.session()
+      const given = [visible, wanted, url].filter((value) => value !== undefined).length
+      if (given !== 1) throw new Error('expect needs exactly one of visible, text, url')
+      if (url === undefined) {
+        if (!where) throw new Error('expect with visible or text needs a target')
+        checkTarget(where)
+      } else if (where) throw new Error('expect with url takes no target')
+      const label = url !== undefined ? `expect url contains ${JSON.stringify(url)}`
+        : visible !== undefined ? `expect ${describeTarget(where)} ${visible ? 'visible' : 'hidden'}` : `expect ${describeTarget(where)} contains ${JSON.stringify(wanted)}`
+      const at = session.rec.offset()
+      const started = Date.now()
+      const options = { timeout: EXPECT_TIMEOUT_MS }
+      let message
+      try {
+        if (url !== undefined) await session.expect(session.page).toHaveURL(new RegExp(url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), options)
+        else if (visible !== undefined) await (visible ? session.expect(locatorFor(session.page, where)).toBeVisible(options) : session.expect(locatorFor(session.page, where)).toBeHidden(options))
+        else await session.expect(locatorFor(session.page, where)).toContainText(wanted, options)
+      } catch (error) {
+        message = firstLines(error.message, 3)
+      }
+      session.asserts[message ? 'failed' : 'passed']++
+      session.rec.add('action', 'action.expect', {
+        type: 'expect', targetLabel: cleanText(label, 300), durationMs: Date.now() - started, failed: Boolean(message), ...(message ? { message } : {}),
+      }, undefined, at)
+      return message ? { pass: false, message } : { pass: true }
+    },
+
+    async finish({ verdict, summary }) {
+      const session = current
+      if (!session) throw new Error('No session. Call start_session first.')
+      const config = requireConfig(await getConfig())
+      if (!session.stopped) {
+        ctx.mark(`Verdict ${verdict.toUpperCase()}: ${summary}`, verdict === 'fail')
+        session.recording = await session.rec.stop()
+        await session.browser.close().catch(() => {})
+        session.stopped = true
+      }
+      const { recording } = session
+      const events = [...recording.events].sort((a, b) => a.offsetMs - b.offsetMs)
+      const { passed, failed } = session.asserts
+      const lines = [`Agent session, verdict ${verdict.toUpperCase()}.`, summary, `Assertions: ${passed} passed, ${failed} failed.`]
+      if (recording.warnings.length) lines.push('', ...recording.warnings)
+      const link = await upload(config, {
+        title: `${verdict.toUpperCase()} · ${session.title}`.slice(0, 300), description: lines.join('\n').slice(0, 11_000),
+        environment: {
+          capturedAt: new Date(recording.startedAt).toISOString(), url: recording.url, os: platform(), osVersion: release(), browser: 'chromium',
+          windowWidth: session.viewport.width, windowHeight: session.viewport.height, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        },
+        video: await readFile(session.videoPath), events, durationMs: recording.durationMs,
+      })
+      await rm(session.dir, { recursive: true, force: true })
+      current = null
+      return { url: link, verdict, assertions: session.asserts, summary: networkSummary(events) }
+    },
+
+    async cancel() {
+      if (!current) return { cancelled: false }
+      await current.browser.close().catch(() => {})
+      await rm(current.dir, { recursive: true, force: true })
+      current = null
+      return { cancelled: true }
+    },
+  }
+
+  async function callTool({ name, arguments: args = {} } = {}) {
+    const tool = TOOLS[name]
+    if (!tool) throw rpcError(-32602, `Unknown tool ${name}`)
+    const problem = validate(tool.schema, args)
+    if (problem) return { ...text(`Invalid arguments for ${name}: ${problem}`), isError: true }
+    try {
+      const result = await tool.run(args, ctx)
+      return result?.image ? { content: [{ type: 'image', data: result.image, mimeType: 'image/png' }] } : text(result)
+    } catch (error) {
+      return { ...text(error.message), isError: true }
+    }
+  }
+
+  // One JSON-RPC message in, the response out (undefined for notifications).
+  async function handle(message) {
+    const { id, method, params } = message ?? {}
+    try {
+      let result
+      if (method === 'initialize') {
+        result = {
+          protocolVersion: params?.protocolVersion ?? PROTOCOL_VERSION, capabilities: { tools: {} },
+          serverInfo: { name: 'zapp-browser', version },
+        }
+      } else if (method === 'ping') result = {}
+      else if (method === 'tools/list') {
+        result = { tools: Object.entries(TOOLS).map(([name, tool]) => ({ name, description: tool.description, inputSchema: tool.schema })) }
+      } else if (method === 'tools/call') result = await callTool(params)
+      else if (id === undefined) return
+      else throw rpcError(-32601, `Method not found: ${method}`)
+      return id === undefined ? undefined : { jsonrpc: '2.0', id, result }
+    } catch (error) {
+      return id === undefined ? undefined : { jsonrpc: '2.0', id, error: { code: error.code ?? -32603, message: error.message } }
+    }
+  }
+
+  return { handle, close: () => ctx.cancel() }
+}
+
+// Reads requests from stdin and writes responses to stdout until stdin closes. Logs go to stderr only.
+export async function serve({ input = process.stdin, output = process.stdout, mcp = createMcp() } = {}) {
+  let queue = Promise.resolve()
+  const write = (message) => message && output.write(`${JSON.stringify(message)}\n`)
+  createInterface({ input }).on('line', (line) => {
+    if (!line.trim()) return
+    let message
+    try { message = JSON.parse(line) } catch { return write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) }
+    queue = queue.then(() => mcp.handle(message)).then(write)
+  })
+  await new Promise((resolve) => input.on('close', resolve))
+  await queue
+  await mcp.close()
+}
