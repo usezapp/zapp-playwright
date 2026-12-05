@@ -3,3 +3,4 @@ test-results/
 playwright-report/
 *-auth.json
 spike-chromiumoxide/target/
+native/zapp-browser/target/

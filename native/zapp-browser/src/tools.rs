@@ -1,0 +1,476 @@
+//! The MCP tools: names, descriptions and argument schemas match `src/mcp.js`.
+
+use serde_json::{Value, json};
+
+use crate::{
+    auth,
+    clean::{clean_text, clean_url, first_lines, redact_filled},
+    locator::{check_target, check_url, describe_target},
+    session::{self, Expectation, Session, err},
+    upload::{self, Report},
+};
+
+const PROTOCOL_VERSION: &str = "2025-03-26";
+
+fn target_schema() -> Value {
+    let string = json!({ "type": "string" });
+    json!({
+        "type": "object",
+        "description": "The element: exactly one of role (with optional name), testId, label, text or selector.",
+        "properties": { "role": string, "name": string, "testId": string, "label": string, "text": string, "selector": string },
+    })
+}
+
+/// name, description, input schema: the same list and order as the Node server.
+fn tools() -> Vec<(&'static str, &'static str, Value)> {
+    let string = json!({ "type": "string" });
+    let target = target_schema();
+    vec![
+        ("start_session", "Start a browser and recording, and open url. Call first; one session at a time.", json!({
+            "type": "object", "required": ["url", "title"],
+            "properties": {
+                "url": { "type": "string", "description": "The page to open." },
+                "title": { "type": "string", "description": "What is being proven; becomes the report title." },
+                "viewport": { "type": "object", "properties": { "width": { "type": "number" }, "height": { "type": "number" } }, "description": "Default 1280x720." },
+            },
+        })),
+        ("navigate", "Go to a URL.", json!({ "type": "object", "required": ["url"], "properties": { "url": string } })),
+        ("click", "Click an element.", json!({ "type": "object", "required": ["target"], "properties": { "target": target } })),
+        ("fill", "Type into an input. The value is not recorded as an event, but it can show in the video (except in password fields) and in request bodies the page sends; request-body fields exactly equal to it are redacted before upload. Do not type real secrets.",
+            json!({ "type": "object", "required": ["target", "value"], "properties": { "target": target, "value": string } })),
+        ("press", "Press a key, e.g. Enter or Control+A.", json!({ "type": "object", "required": ["key"], "properties": { "key": string } })),
+        ("select", "Choose an option (by value or label) in a select.",
+            json!({ "type": "object", "required": ["target", "value"], "properties": { "target": target, "value": string } })),
+        ("snapshot", "A compact accessibility tree of the page plus its data-testid elements, to pick targets with. Not recorded.", json!({ "type": "object", "properties": {} })),
+        ("screenshot", "A PNG screenshot of the page, for when the tree is not enough. Not recorded.", json!({ "type": "object", "properties": {} })),
+        ("expect", "Check something and record it as a pass or fail assertion: target visible (true or false), target contains text, or the page url contains a string. Give one of visible, text, url.",
+            json!({ "type": "object", "properties": { "target": target, "visible": { "type": "boolean" }, "text": string, "url": string } })),
+        ("note", "Say why you are doing the next step. Recorded as a step on the timeline.", json!({ "type": "object", "required": ["text"], "properties": { "text": string } })),
+        ("finish", "Stop recording, upload to Zapp and return the report link. Give the verdict and a short summary.",
+            json!({ "type": "object", "required": ["verdict", "summary"], "properties": { "verdict": { "type": "string", "enum": ["pass", "fail"] }, "summary": string } })),
+        ("cancel", "Throw the session away without uploading.", json!({ "type": "object", "properties": {} })),
+    ]
+}
+
+/// Argument validation, a port of `validate` in `src/mcp.js`. Returns an error message, or None.
+pub fn validate(schema: &Value, value: &Value, path: &str) -> Option<String> {
+    let name = if path.is_empty() { "arguments" } else { path };
+    let prefix = if path.is_empty() { String::new() } else { format!("{path}.") };
+    let kind = schema["type"].as_str().unwrap_or_default();
+    if kind == "object" {
+        let Some(map) = value.as_object() else { return Some(format!("{name} must be an object")) };
+        for key in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if !map.contains_key(key) {
+                return Some(format!("{prefix}{key} is required"));
+            }
+        }
+        for (key, child) in map {
+            let Some(child_schema) = schema["properties"].get(key) else { return Some(format!("{prefix}{key} is not a known argument")) };
+            if let Some(problem) = validate(child_schema, child, &format!("{prefix}{key}")) {
+                return Some(problem);
+            }
+        }
+        return None;
+    }
+    let right = match kind {
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "number" => value.is_number(),
+        _ => true,
+    };
+    if !right {
+        return Some(format!("{name} must be a {kind}"));
+    }
+    if let Some(allowed) = schema["enum"].as_array() {
+        if !allowed.contains(value) {
+            let list: Vec<&str> = allowed.iter().filter_map(Value::as_str).collect();
+            return Some(format!("{name} must be one of {}", list.join(", ")));
+        }
+    }
+    None
+}
+
+/// A tool's result: JSON text, or an image.
+enum Out {
+    Json(Value),
+    Image(String),
+}
+
+#[derive(Default)]
+pub struct Mcp {
+    session: Option<Session>,
+}
+
+struct RpcError(i64, String);
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+impl Mcp {
+    pub async fn close(&mut self) {
+        if let Some(session) = self.session.take() {
+            session.cancel().await;
+        }
+    }
+
+    /// One JSON-RPC message in, the response out (None for notifications).
+    pub async fn handle(&mut self, message: Value) -> Option<Value> {
+        let id = message.get("id").cloned();
+        let method = message["method"].as_str().unwrap_or_default();
+        let params = &message["params"];
+        let result: Result<Value, RpcError> = match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": params["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION), "capabilities": { "tools": {} },
+                "serverInfo": { "name": "zapp-browser", "version": env!("CARGO_PKG_VERSION") },
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tools().into_iter().map(|(name, description, schema)| json!({ "name": name, "description": description, "inputSchema": schema })).collect::<Vec<_>>() })),
+            "tools/call" => self.call_tool(params).await,
+            _ if id.is_none() => return None,
+            _ => Err(RpcError(-32601, format!("Method not found: {method}"))),
+        };
+        let id = id?;
+        Some(match result {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Err(RpcError(code, message)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
+        })
+    }
+
+    async fn call_tool(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let name = params["name"].as_str().unwrap_or_default();
+        let Some((_, _, schema)) = tools().into_iter().find(|(tool, _, _)| *tool == name) else {
+            return Err(RpcError(-32602, format!("Unknown tool {}", params["name"].as_str().unwrap_or("undefined"))));
+        };
+        let args = if params["arguments"].is_null() { json!({}) } else { params["arguments"].clone() };
+        let text = |value: String, is_error: bool| {
+            let mut result = json!({ "content": [{ "type": "text", "text": value }] });
+            if is_error {
+                result["isError"] = json!(true);
+            }
+            result
+        };
+        if let Some(problem) = validate(&schema, &args, "") {
+            return Ok(text(format!("Invalid arguments for {name}: {problem}"), true));
+        }
+        Ok(match self.run(name, &args).await {
+            Ok(Out::Json(value)) => text(value.to_string(), false),
+            Ok(Out::Image(data)) => json!({ "content": [{ "type": "image", "data": data, "mimeType": "image/png" }] }),
+            Err(message) => text(message, true),
+        })
+    }
+
+    fn session(&mut self) -> Result<&mut Session, String> {
+        let session = self.session.as_mut().ok_or("No session. Call start_session first.")?;
+        if session.stopped.is_some() {
+            return Err("The session is stopped, only finish (to retry the upload) or cancel work.".to_owned());
+        }
+        Ok(session)
+    }
+
+    async fn run(&mut self, name: &str, args: &Value) -> Result<Out, String> {
+        let string = |key: &str| args[key].as_str().unwrap_or_default().to_owned();
+        match name {
+            "start_session" => self.start(args).await.map(Out::Json),
+            "navigate" => {
+                let url = string("url");
+                check_url(&url)?;
+                let page = self.session()?.page.clone();
+                self.step_raw(&format!("goto {url}"), async move {
+                    page.goto(url.as_str()).await.map_err(err)?;
+                    Ok(url_result(&page).await)
+                })
+                .await
+                .map(Out::Json)
+            }
+            "click" => {
+                let target = args["target"].clone();
+                let label = format!("click {}", describe_target(&target)?);
+                let page = self.session()?.page.clone();
+                self.step_raw(&label, async move { session::click(&page, &target).await.map(|()| json!({ "clicked": true })) }).await.map(Out::Json)
+            }
+            "fill" => {
+                let (target, value) = (args["target"].clone(), string("value"));
+                let label = format!("fill {} (value not recorded)", describe_target(&target)?);
+                let page = self.session()?.page.clone();
+                let typed = value.clone();
+                let result = self.step_raw(&label, async move { session::fill(&page, &target, &typed).await.map(|()| json!({ "filled": true })) }).await?;
+                if !value.is_empty() {
+                    self.session()?.filled.insert(value);
+                }
+                Ok(Out::Json(result))
+            }
+            "press" => {
+                let key = string("key");
+                let page = self.session()?.page.clone();
+                let pressed = key.clone();
+                self.step_raw(&format!("press {key}"), async move { session::press(&page, &pressed).await.map(|()| json!({ "pressed": pressed })) }).await.map(Out::Json)
+            }
+            "select" => {
+                let (target, value) = (args["target"].clone(), string("value"));
+                let label = format!("select {} in {}", json!(value), describe_target(&target)?);
+                let page = self.session()?.page.clone();
+                self.step_raw(&label, async move { session::select(&page, &target, &value).await.map(|()| json!({ "selected": value })) }).await.map(Out::Json)
+            }
+            "snapshot" => session::snapshot(&self.session()?.page).await.map(Out::Json),
+            "screenshot" => session::screenshot(&self.session()?.page).await.map(Out::Image),
+            "expect" => self.expect(args).await.map(Out::Json),
+            "note" => {
+                self.session()?.rec.mark(&format!("Note: {}", string("text")), false);
+                Ok(Out::Json(json!({ "noted": true })))
+            }
+            "finish" => self.finish(&string("verdict"), &string("summary")).await.map(Out::Json),
+            "cancel" => Ok(Out::Json(match self.session.take() {
+                Some(session) => {
+                    session.cancel().await;
+                    json!({ "cancelled": true })
+                }
+                None => json!({ "cancelled": false }),
+            })),
+            _ => Err(format!("Unknown tool {name}")),
+        }
+    }
+
+    async fn start(&mut self, args: &Value) -> Result<Value, String> {
+        let url = args["url"].as_str().unwrap_or_default().to_owned();
+        if self.session.is_some() {
+            return Err("A session is already running. Call finish or cancel first.".to_owned());
+        }
+        check_url(&url)?;
+        auth::resolve_config(env).await?.require()?; // fail before opening a browser
+        let size = |key: &str, default: u32| args["viewport"][key].as_f64().map_or(default, |value| value.clamp(100.0, 4000.0) as u32);
+        let viewport = (size("width", 1280), size("height", 720));
+        let dir = session::temp_dir()?;
+        match Session::start(args["title"].as_str().unwrap_or_default().to_owned(), viewport, dir.clone()).await {
+            Ok(session) => self.session = Some(session),
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(error);
+            }
+        }
+        let page = self.session()?.page.clone();
+        self.step_raw(&format!("goto {url}"), async move {
+            page.goto(url.as_str()).await.map_err(err)?;
+            let mut result = url_result(&page).await;
+            result["started"] = json!(true);
+            Ok(result)
+        })
+        .await
+    }
+
+    /// Runs `work` and puts it on the timeline as an `action.api` step, with the failure if it fails.
+    async fn step_raw(&mut self, label: &str, work: impl Future<Output = Result<Value, String>>) -> Result<Value, String> {
+        let rec = self.session.as_ref().ok_or("No session. Call start_session first.")?.rec.clone();
+        let (at, started) = (rec.offset(), std::time::Instant::now());
+        let data = |failed: bool, message: Option<String>| {
+            let mut data = json!({ "type": "pw:api", "targetLabel": clean_text(label, 300), "durationMs": started.elapsed().as_millis() as u64, "failed": failed });
+            if let Some(message) = message {
+                data["message"] = json!(message);
+            }
+            data
+        };
+        match work.await {
+            Ok(result) => {
+                rec.add("action", "action.api", data(false, None), None, at);
+                Ok(result)
+            }
+            Err(error) => {
+                let message = first_lines(&error, 3);
+                rec.add("action", "action.api", data(true, Some(message.clone())), None, at);
+                Err(message)
+            }
+        }
+    }
+
+    async fn expect(&mut self, args: &Value) -> Result<Value, String> {
+        let target = args.get("target");
+        let (visible, text, url) = (args.get("visible"), args["text"].as_str(), args["url"].as_str());
+        if [visible.is_some(), text.is_some(), url.is_some()].into_iter().filter(|given| *given).count() != 1 {
+            return Err("expect needs exactly one of visible, text, url".to_owned());
+        }
+        if url.is_none() {
+            check_target(target.ok_or("expect with visible or text needs a target")?)?;
+        } else if target.is_some() {
+            return Err("expect with url takes no target".to_owned());
+        }
+        let subject = target.map(describe_target).transpose()?.unwrap_or_default();
+        let (label, what) = match (visible.and_then(Value::as_bool), text, url) {
+            (_, _, Some(url)) => (format!("expect url contains {}", json!(url)), Expectation::Url(url)),
+            (Some(visible), _, _) => (format!("expect {subject} {}", if visible { "visible" } else { "hidden" }), Expectation::Visible(visible)),
+            (_, Some(text), _) => (format!("expect {subject} contains {}", json!(text)), Expectation::Text(text)),
+            _ => return Err("expect needs exactly one of visible, text, url".to_owned()),
+        };
+        let session = self.session()?;
+        let (at, started) = (session.rec.offset(), std::time::Instant::now());
+        let outcome = session::expect(&session.page, target, what).await;
+        let message = outcome.err().map(|message| first_lines(&message, 3));
+        if message.is_some() { session.asserts.1 += 1 } else { session.asserts.0 += 1 }
+        let mut data = json!({ "type": "expect", "targetLabel": clean_text(&label, 300), "durationMs": started.elapsed().as_millis() as u64, "failed": message.is_some() });
+        if let Some(message) = &message {
+            data["message"] = json!(message);
+        }
+        session.rec.add("action", "action.expect", data, None, at);
+        Ok(match message {
+            Some(message) => json!({ "pass": false, "message": message }),
+            None => json!({ "pass": true }),
+        })
+    }
+
+    async fn finish(&mut self, verdict: &str, summary: &str) -> Result<Value, String> {
+        let session = self.session.as_mut().ok_or("No session. Call start_session first.")?;
+        let (url, token, workspace) = auth::resolve_config(env).await?.require()?;
+        let (captured_at, timezone) = if session.stopped.is_none() {
+            session.rec.mark(&format!("Verdict {}: {summary}", verdict.to_uppercase()), verdict == "fail");
+            let bits = session::environment_bits(&session.page, session.rec.started_at_ms).await;
+            session.stop().await?;
+            bits
+        } else {
+            (String::new(), "UTC".to_owned())
+        };
+        let recording = session.stopped.as_ref().ok_or("The session did not stop")?;
+        let mut events = recording.events.clone();
+        redact_filled(&mut events, &session.filled);
+        events.sort_by_key(|event| event["offsetMs"].as_u64().unwrap_or(0));
+        let (passed, failed) = session.asserts;
+        let mut lines = vec![format!("Agent session, verdict {}.", verdict.to_uppercase()), summary.to_owned(), format!("Assertions: {passed} passed, {failed} failed.")];
+        if !recording.warnings.is_empty() {
+            lines.push(String::new());
+            lines.extend(recording.warnings.clone());
+        }
+        let environment = json!({
+            "capturedAt": captured_at, "url": recording.url, "os": os_name(), "osVersion": os_version(), "browser": "chromium",
+            "windowWidth": session.viewport.0, "windowHeight": session.viewport.1, "timezone": timezone,
+        });
+        let summary_line = network_summary(&events);
+        let report = Report {
+            title: format!("{} · {}", verdict.to_uppercase(), session.title).chars().take(300).collect(),
+            description: lines.join("\n").chars().take(11_000).collect(),
+            environment,
+            video: std::fs::read(&session.video_path).map_err(err)?,
+            events,
+            duration_ms: recording.duration_ms as f64,
+        };
+        let link = upload::upload(&url, &token, &workspace, report).await?;
+        if let Some(session) = self.session.take() {
+            let _ = std::fs::remove_dir_all(&session.dir);
+        }
+        Ok(json!({ "url": link, "verdict": verdict, "assertions": { "passed": passed, "failed": failed }, "summary": summary_line }))
+    }
+}
+
+async fn url_result(page: &chromiumoxide::Page) -> Value {
+    match page.url().await.ok().flatten().and_then(|url| clean_url(&url)) {
+        Some(url) => json!({ "url": url }),
+        None => json!({}),
+    }
+}
+
+fn os_name() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    }
+}
+
+fn os_version() -> String {
+    std::process::Command::new("uname").arg("-r").output().ok().map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned()).unwrap_or_default()
+}
+
+/// One line an agent can trust without opening the report; the same as `networkSummary` in `src/reporter.js`.
+pub fn network_summary(events: &[Value]) -> String {
+    let network: Vec<&Value> = events.iter().filter(|event| event["category"] == "network" && event["data"]["method"].is_string()).collect();
+    let path = |url: &str| url::Url::parse(url).map_or_else(|_| url.to_owned(), |url| url.path().to_owned());
+    let writes: Vec<String> = network
+        .iter()
+        .filter(|event| ["POST", "PUT", "PATCH", "DELETE"].contains(&event["data"]["method"].as_str().unwrap_or_default()))
+        .map(|event| {
+            let data = &event["data"];
+            let outcome = if data["failed"] == true { "failed".to_owned() } else { data["status"].as_i64().map_or("?".to_owned(), |status| status.to_string()) };
+            format!("{} {} {outcome}", data["method"].as_str().unwrap_or_default(), path(data["url"].as_str().unwrap_or_default()))
+        })
+        .collect();
+    let failed = network.iter().filter(|event| event["data"]["failed"] == true || event["data"]["status"].as_i64().is_some_and(|status| status >= 400)).count();
+    let console_errors = events.iter().filter(|event| event["category"] == "console" && event["data"]["level"] == "error").count();
+    let shown = if writes.len() > 8 { [writes[..8].to_vec(), vec![format!("+{} more", writes.len() - 8)]].concat() } else { writes };
+    let writes = if shown.is_empty() { "none".to_owned() } else { shown.join(", ") };
+    format!("writes: {writes} · failed requests: {failed} · console errors: {console_errors}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(method: &str, url: &str, status: Option<i64>, failed: bool) -> Value {
+        let mut data = json!({ "method": method, "url": url });
+        if let Some(status) = status {
+            data["status"] = json!(status);
+        }
+        if failed {
+            data["failed"] = json!(true);
+        }
+        json!({ "category": "network", "data": data })
+    }
+
+    #[test]
+    fn network_summary_matches_the_reporters_line() {
+        let events = vec![
+            request("GET", "https://app.test/api/users?page=1", Some(200), false),
+            request("POST", "https://app.test/api/users", Some(201), false),
+            request("PATCH", "https://app.test/api/users/7", Some(500), false),
+            request("DELETE", "https://app.test/api/users/7", None, true),
+            json!({ "category": "console", "data": { "level": "error", "message": "boom" } }),
+            json!({ "category": "console", "data": { "level": "log", "message": "ok" } }),
+        ];
+        assert_eq!(network_summary(&events), "writes: POST /api/users 201, PATCH /api/users/7 500, DELETE /api/users/7 failed · failed requests: 2 · console errors: 1");
+        assert_eq!(network_summary(&[]), "writes: none · failed requests: 0 · console errors: 0");
+    }
+
+    #[test]
+    fn validation_reports_the_same_problems_as_the_node_server() {
+        let schema = |name: &str| tools().into_iter().find(|tool| tool.0 == name).unwrap().2;
+        let check = |name: &str, args: Value| validate(&schema(name), &args, "");
+        assert_eq!(check("navigate", json!({})).as_deref(), Some("url is required"));
+        assert_eq!(check("navigate", json!({ "url": 5 })).as_deref(), Some("url must be a string"));
+        assert_eq!(check("click", json!({ "target": { "testId": "x", "bogus": 1 } })).as_deref(), Some("target.bogus is not a known argument"));
+        assert_eq!(check("finish", json!({ "verdict": "maybe", "summary": "s" })).as_deref(), Some("verdict must be one of pass, fail"));
+        assert_eq!(check("start_session", json!({ "url": "x", "title": "t", "viewport": { "width": "wide" } })).as_deref(), Some("viewport.width must be a number"));
+        assert_eq!(check("note", json!("x")).as_deref(), Some("arguments must be an object"));
+        assert_eq!(check("expect", json!({ "visible": true })), None);
+    }
+
+    #[tokio::test]
+    async fn protocol_basics_and_tool_errors_without_a_browser() {
+        let mut mcp = Mcp::default();
+        let list = mcp.handle(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await.unwrap();
+        let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
+        assert_eq!(names, ["start_session", "navigate", "click", "fill", "press", "select", "snapshot", "screenshot", "expect", "note", "finish", "cancel"]);
+        let init = mcp.handle(json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } })).await.unwrap();
+        assert_eq!((init["result"]["protocolVersion"].as_str(), init["result"]["serverInfo"]["name"].as_str()), (Some("2025-06-18"), Some("zapp-browser")));
+        assert!(mcp.handle(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).await.is_none());
+        assert_eq!(mcp.handle(json!({ "jsonrpc": "2.0", "id": 2, "method": "nope" })).await.unwrap()["error"]["code"], -32601);
+        assert_eq!(mcp.handle(json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "nope" } })).await.unwrap()["error"]["code"], -32602);
+
+        let mut call = async |name: &str, arguments: Value| {
+            let response = mcp.handle(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } })).await.unwrap();
+            (response["result"]["isError"] == true, response["result"]["content"][0]["text"].as_str().unwrap_or_default().to_owned())
+        };
+        assert_eq!(call("navigate", json!({})).await, (true, "Invalid arguments for navigate: url is required".to_owned()));
+        assert_eq!(call("click", json!({ "target": { "testId": "x" } })).await, (true, "No session. Call start_session first.".to_owned()));
+        assert_eq!(call("cancel", json!({})).await, (false, r#"{"cancelled":false}"#.to_owned()));
+        let (error, message) = call("start_session", json!({ "url": "file:///etc/passwd", "title": "t" })).await;
+        assert!(error && message.starts_with("Only http(s)"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn start_session_says_to_sign_in_before_opening_a_browser() {
+        let _guard = crate::auth::tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        crate::auth::tests::temp_config_dir("signin");
+        // SAFETY: tests holding SERIAL are the only code touching the environment.
+        unsafe { for name in ["ZAPP_URL", "ZAPP_TOKEN", "ZAPP_WORKSPACE"] { std::env::remove_var(name) } }
+        let mut mcp = Mcp::default();
+        let response = mcp.handle(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "start_session", "arguments": { "url": "http://x.test", "title": "t" } } })).await.unwrap();
+        assert_eq!(response["result"]["isError"], true);
+        assert!(response["result"]["content"][0]["text"].as_str().unwrap().contains("Run `npx @zapp/playwright login` first"));
+    }
+}
