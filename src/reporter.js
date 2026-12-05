@@ -4,7 +4,8 @@
 //   FAIL  checkout › shows the receipt  https://zapp.example/s/<id>
 //         expect(locator).toBeVisible() failed ...
 //
-// Configuration comes from the environment (or reporter options of the same names in camelCase):
+// Configuration comes from the environment (or reporter options of the same names in camelCase), which win; if
+// they are not set, the sign-in stored by `zapp-playwright login` is used:
 //   ZAPP_URL        the Zapp server, e.g. https://api.zapp.example
 //   ZAPP_TOKEN      a personal access token with the `capture` scope
 //   ZAPP_WORKSPACE  the workspace id the reports go to
@@ -15,6 +16,7 @@ import { randomUUID } from 'node:crypto'
 import os from 'node:os'
 import { basename } from 'node:path'
 import { cleanText } from './clean.js'
+import { resolveConfig } from './auth.js'
 
 const STEP_KINDS = { 'test.step': 'action.step', 'pw:api': 'action.api', expect: 'action.expect' }
 
@@ -45,7 +47,7 @@ export function actionEvents(steps, startedAt) {
   return events
 }
 
-function firstLines(text, count) {
+export function firstLines(text, count) {
   return cleanText(text, 4000).split('\n').map((line) => line.trim()).filter(Boolean).slice(0, count).join('\n')
 }
 
@@ -122,11 +124,7 @@ export async function upload(config, { title, description, environment, video, e
 
 export default class ZappReporter {
   constructor(options = {}) {
-    this.config = {
-      url: options.url ?? process.env.ZAPP_URL,
-      token: options.token ?? process.env.ZAPP_TOKEN,
-      workspace: options.workspace ?? process.env.ZAPP_WORKSPACE,
-    }
+    this.options = options
     this.pending = []
   }
 
@@ -135,10 +133,20 @@ export default class ZappReporter {
   }
 
   onBegin() {
-    const missing = Object.entries({ ZAPP_URL: 'url', ZAPP_TOKEN: 'token', ZAPP_WORKSPACE: 'workspace' })
-      .filter(([, key]) => !this.config[key]).map(([name]) => name)
-    if (missing.length) console.log(`zapp: not uploading, set ${missing.join(', ')}`)
-    this.enabled = !missing.length
+    this.ready = this.setup()
+  }
+
+  // The upload config, or undefined (after saying why) when there is nothing to upload to.
+  async setup() {
+    try {
+      const config = await resolveConfig(this.options)
+      const missing = Object.entries({ ZAPP_URL: 'url', ZAPP_TOKEN: 'token', ZAPP_WORKSPACE: 'workspace' })
+        .filter(([, key]) => !config[key]).map(([name]) => name)
+      if (!missing.length) return config
+      console.log(`zapp: not uploading, run \`npx @zapp/playwright login\` or set ${missing.join(', ')}`)
+    } catch (error) {
+      console.log(`zapp: not uploading, ${error.message}`)
+    }
   }
 
   onTestEnd(test, result) {
@@ -154,7 +162,8 @@ export default class ZappReporter {
     if (!video?.path || !eventsFile?.body) return `${head}  (no recording: use test from @zapp/playwright)${error}`
     const recording = JSON.parse(eventsFile.body.toString())
     const summary = `\n      ${networkSummary(recording.events)}`
-    if (!this.enabled) return `${head}${summary}${error}`
+    const config = await (this.ready ??= this.setup())
+    if (!config) return `${head}${summary}${error}`
     try {
       const events = [...recording.events, ...actionEvents(result.steps, recording.startedAt)]
         .sort((a, b) => a.offsetMs - b.offsetMs)
@@ -165,7 +174,7 @@ export default class ZappReporter {
         windowWidth: recording.viewport?.width, windowHeight: recording.viewport?.height,
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       }
-      const link = await upload(this.config, {
+      const link = await upload(config, {
         ...reportText(test, result, recording), environment, events,
         video: await readFile(video.path), durationMs: recording.durationMs,
       })
