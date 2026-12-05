@@ -120,10 +120,42 @@ test('login with several workspaces asks, and --workspace skips the question', a
   }
 })
 
-test('login refuses a redirect with the wrong state', async () => {
+test('login ignores a redirect with the wrong state, and honors an error only with the right one', async () => {
   const zapp = await fakeZapp({ tamperState: true })
   try {
-    await assert.rejects(login({ url: zapp.origin, open: follow, log: () => {} }), /unexpected state/)
+    await assert.rejects(login({ url: zapp.origin, open: follow, log: () => {}, timeoutMs: 700 }), /timed out/)
+  } finally {
+    zapp.close()
+  }
+  const fake = await fakeZapp()
+  try {
+    await assert.rejects(login({
+      url: fake.origin, log: () => {}, timeoutMs: 5000,
+      open: (url) => {
+        const { redirect_uri: redirect, state } = Object.fromEntries(new URL(url).searchParams)
+        const base = new URL(redirect).origin
+        void (async () => {
+          assert.equal((await fetch(`${base}/callback?error=access_denied&state=forged`)).status, 400)
+          assert.equal((await fetch(`${base}/callback?error=access_denied&state=${state}&error_description=no`)).status, 400)
+          assert.equal((await fetch(`${base}/callback?code=late&state=${state}`).catch(() => ({ status: 'closed' }))).status !== 200, true)
+        })()
+      },
+    }), /sign-in was refused: no/)
+  } finally {
+    fake.close()
+  }
+})
+
+test('two processes refreshing at once refresh once; the folder is private', async () => {
+  const zapp = await fakeZapp()
+  try {
+    await login({ url: zapp.origin, open: follow, log: () => {} })
+    await saveCredentials({ ...(await loadCredentials()), expires_at: Date.now() - 1000 })
+    const before = zapp.seen.tokens.length
+    const [a, b] = await Promise.all([fresh(), fresh()])
+    assert.equal(zapp.seen.tokens.length, before + 1)
+    assert.equal(a.access_token, b.access_token)
+    assert.equal((await stat(join(credentialsPath(), '..'))).mode & 0o777, 0o700)
   } finally {
     zapp.close()
   }

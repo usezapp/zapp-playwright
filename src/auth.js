@@ -11,7 +11,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
@@ -56,11 +56,41 @@ export async function loadCredentials() {
 
 export async function saveCredentials(data) {
   const path = credentialsPath()
-  await mkdir(join(path, '..'), { recursive: true, mode: 0o700 })
+  const dir = join(path, '..')
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  await chmod(dir, 0o700) // also when the folder already existed
   const temp = `${path}.${process.pid}.tmp`
   await writeFile(temp, JSON.stringify(data, null, 2), { mode: 0o600 })
   await chmod(temp, 0o600)
   await rename(temp, path)
+}
+
+// A lock file made with an exclusive create, so two processes do not refresh (and rotate) the same refresh token
+// at once. A lock older than STALE_LOCK_MS is taken over: its owner died.
+const STALE_LOCK_MS = 30_000
+const LOCK_WAIT_MS = 15_000
+
+async function withLock(task) {
+  const lock = `${credentialsPath()}.lock`
+  await mkdir(join(lock, '..'), { recursive: true, mode: 0o700 })
+  const deadline = Date.now() + LOCK_WAIT_MS
+  for (;;) {
+    try {
+      await (await open(lock, 'wx', 0o600)).close()
+      break
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error
+      const age = await stat(lock).then((info) => Date.now() - info.mtimeMs, () => 0)
+      if (age > STALE_LOCK_MS) await unlink(lock).catch(() => {})
+      else if (Date.now() > deadline) throw new Error(`could not lock ${lock}; remove it if no other zapp-playwright is running`)
+      else await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+  }
+  try {
+    return await task()
+  } finally {
+    await unlink(lock).catch(() => {})
+  }
 }
 
 // HTTP
@@ -75,7 +105,7 @@ async function readJson(response, what) {
 const tokenRequest = async (endpoint, params) => readJson(await fetch(endpoint, {
   method: 'POST',
   headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-  body: new URLSearchParams(params),
+  body: new URLSearchParams(Object.entries(params).filter(([, value]) => value)), // never an empty param
 }), 'token request')
 
 export async function discover(origin) {
@@ -110,16 +140,25 @@ function openBrowser(url) {
 // Listens on a free loopback port for the redirect. `code` resolves with the authorization code.
 function loopback(state, timeoutMs) {
   let settle
+  let done = false
   const code = new Promise((resolve, reject) => (settle = { resolve, reject }))
   const server = createServer((request, response) => {
     const url = new URL(request.url, 'http://127.0.0.1')
-    if (url.pathname !== '/callback') { response.statusCode = 404; return response.end() }
+    // Only a request carrying our state counts; anything else (strays, probes) is ignored and does not end the login.
+    if (done || url.pathname !== '/callback' || url.searchParams.get('state') !== state) {
+      response.statusCode = done ? 410 : 400
+      return response.end()
+    }
+    done = true
     const problem = url.searchParams.get('error')
       ? `sign-in was refused: ${url.searchParams.get('error_description') ?? url.searchParams.get('error')}`
-      : url.searchParams.get('state') !== state ? 'sign-in returned an unexpected state' : !url.searchParams.get('code') ? 'sign-in returned no code' : null
+      : !url.searchParams.get('code') ? 'sign-in returned no code' : null
     response.statusCode = problem ? 400 : 200
     response.setHeader('Content-Type', 'text/html; charset=utf-8')
-    response.end(`<!doctype html><title>Zapp</title><p>${problem ? 'Sign-in failed. You can close this tab.' : 'Signed in to Zapp. You can close this tab.'}</p>`)
+    response.end(`<!doctype html><title>Zapp</title><p>${problem ? 'Sign-in failed. You can close this tab.' : 'Signed in to Zapp. You can close this tab.'}</p>`, () => {
+      server.close()
+      server.closeAllConnections()
+    })
     if (problem) settle.reject(new Error(problem))
     else settle.resolve(url.searchParams.get('code'))
   })
@@ -212,21 +251,30 @@ export async function setWorkspace(id) {
 export async function fresh() {
   const credentials = await loadCredentials()
   if (!credentials.access_token) return null
-  if (credentials.expires_at - REFRESH_MARGIN_MS > Date.now()) return credentials
-  if (!credentials.refresh_token || !credentials.token_endpoint || !credentials.clients?.[credentials.origin]) {
-    throw new Error(`Your Zapp session expired. ${LOGIN_HINT} again.`)
-  }
-  let tokens
-  try {
-    tokens = await tokenRequest(credentials.token_endpoint, {
-      grant_type: 'refresh_token', refresh_token: credentials.refresh_token, client_id: credentials.clients[credentials.origin],
-    })
-  } catch (error) {
-    throw new Error(`Your Zapp session expired (${error.message}). ${LOGIN_HINT} again.`)
-  }
-  const renewed = stored(credentials.origin, tokens, credentials)
-  await saveCredentials(renewed)
-  return renewed
+  const valid = (value) => value.access_token && value.expires_at - REFRESH_MARGIN_MS > Date.now()
+  if (valid(credentials)) return credentials
+  return withLock(async () => {
+    // Another process may have refreshed while we waited for the lock.
+    const current = await loadCredentials()
+    if (!current.access_token) return null
+    if (valid(current)) return current
+    if (!current.refresh_token || !current.token_endpoint || !current.clients?.[current.origin]) {
+      throw new Error(`Your Zapp session expired. ${LOGIN_HINT} again.`)
+    }
+    try {
+      const tokens = await tokenRequest(current.token_endpoint, {
+        grant_type: 'refresh_token', refresh_token: current.refresh_token, client_id: current.clients[current.origin],
+      })
+      const renewed = stored(current.origin, tokens, current)
+      await saveCredentials(renewed)
+      return renewed
+    } catch (error) {
+      // A rotated refresh token is rejected (invalid_grant) when someone else used it first; look once more.
+      const again = await loadCredentials()
+      if (valid(again)) return again
+      throw new Error(`Your Zapp session expired (${error.message}). ${LOGIN_HINT} again.`)
+    }
+  })
 }
 
 // What uploads use: { url, token, workspace }. Options and environment variables (ZAPP_URL, ZAPP_TOKEN,
