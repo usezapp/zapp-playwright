@@ -65,7 +65,7 @@ server's environment to watch the browser window.
 | `start_session` | `{ url, title, viewport?: { width, height } }` | Opens Chromium, starts recording, opens `url` |
 | `navigate` | `{ url }` | `{ url }` |
 | `click` | `{ target }` | `{ clicked }` |
-| `fill` | `{ target, value }` | `{ filled }`. The value is never put in the report data |
+| `fill` | `{ target, value }` | `{ filled }`. The value is not recorded as an event; it can still show in the video and in request bodies, and matching request-body fields are redacted |
 | `press` | `{ key }` | `{ pressed }` |
 | `select` | `{ target, value }` | `{ selected }` (option by value or label) |
 | `snapshot` | `{}` | `{ url, title, tree, testIds }`: a trimmed accessibility tree and the `data-testid` elements |
@@ -76,7 +76,7 @@ server's environment to watch the browser window.
 | `cancel` | `{}` | Throws the session away |
 
 `target` is exactly one of `{ role, name? }`, `{ testId }`, `{ label }`, `{ text }`, `{ selector }`. One session
-runs at a time. `url` in `expect` matches when the page URL contains the string.
+runs at a time. `start_session` and `navigate` accept only `http(s)` URLs (and `about:blank`). `url` in `expect` matches when the page URL contains the string.
 
 The video shows what is on screen: password fields show dots, but other typed text is visible. Do not type real
 secrets into a session.

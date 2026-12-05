@@ -41,17 +41,21 @@ const TOOLS = {
   },
   navigate: {
     description: 'Go to a URL.', schema: { type: 'object', required: ['url'], properties: { url: string } },
-    run: ({ url }, ctx) => ctx.step('action.api', `goto ${url}`, async (page) => { await page.goto(url); return { url: cleanUrl(page.url()) } }),
+    run: ({ url }, ctx) => { checkUrl(url); return ctx.step('action.api', `goto ${url}`, async (page) => { await page.goto(url); return { url: cleanUrl(page.url()) } }) },
   },
   click: {
     description: 'Click an element.', schema: { type: 'object', required: ['target'], properties: { target } },
     run: ({ target: where }, ctx) => ctx.step('action.api', `click ${describeTarget(where)}`, async (page) => { await locatorFor(page, where).click(); return { clicked: true } }),
   },
   fill: {
-    description: 'Type into an input. The value is never recorded in the report data.',
+    description: 'Type into an input. The value is not recorded as an event, but it can show in the video (except in password fields) and in request bodies the page sends; request-body fields exactly equal to it are redacted before upload. Do not type real secrets.',
     schema: { type: 'object', required: ['target', 'value'], properties: { target, value: string } },
     // The label has no value on purpose. Password inputs show dots in the video; other fields show the text.
-    run: ({ target: where, value }, ctx) => ctx.step('action.api', `fill ${describeTarget(where)} (value not recorded)`, async (page) => { await locatorFor(page, where).fill(value); return { filled: true } }),
+    run: ({ target: where, value }, ctx) => ctx.step('action.api', `fill ${describeTarget(where)} (value not recorded)`, async (page) => {
+      await locatorFor(page, where).fill(value)
+      if (value) ctx.session().filled.add(value)
+      return { filled: true }
+    }),
   },
   press: {
     description: 'Press a key, e.g. Enter or Control+A.', schema: { type: 'object', required: ['key'], properties: { key: string } },
@@ -121,7 +125,27 @@ export function validate(schema, value, path = '') {
   return null
 }
 
-const rpcError = (code, message) => Object.assign(new Error(message), { code })
+// Only web pages: no file:, chrome:, data:, javascript: or about: (except about:blank).
+export function checkUrl(value) {
+  let url
+  try { url = new URL(value) } catch { throw new Error(`${value} is not a valid absolute URL`) }
+  if (!['http:', 'https:'].includes(url.protocol) && value !== 'about:blank') throw new Error(`Only http(s) URLs (or about:blank) are allowed, not ${url.protocol}`)
+}
+
+// Request-body fields that exactly equal a value typed with `fill` are replaced before the report leaves the machine.
+export function redactFilled(events, values) {
+  if (!values.size) return events
+  const scrub = (value) => typeof value === 'string' ? (values.has(value) ? '[REDACTED]' : value)
+    : Array.isArray(value) ? value.map(scrub)
+      : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, child]) => [key, scrub(child)])) : value
+  return events.map((event) => {
+    const body = event.details?.request?.body
+    if (body?.state !== 'captured') return event
+    return { ...event, details: { ...event.details, request: { ...event.details.request, body: { ...body, value: scrub(body.value) } } } }
+  })
+}
+
+const rpcError =(code, message) => Object.assign(new Error(message), { code })
 const text = (value) => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] })
 
 async function launch({ viewport }) {
@@ -144,6 +168,7 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, la
 
     async start({ url, title, viewport = { width: 1280, height: 720 } }) {
       if (current) throw new Error('A session is already running. Call finish or cancel first.')
+      checkUrl(url)
       requireConfig(await getConfig()) // fail before opening a browser
       const dir = await mkdtemp(join(tmpdir(), 'zapp-session-'))
       let launched
@@ -152,7 +177,7 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, la
         launched.page.setDefaultTimeout(ACTION_TIMEOUT_MS)
         const { recordPage } = await import('./record.js')
         const rec = await recordPage(launched.page, 'chromium', join(dir, 'zapp.webm'))
-        current = { ...launched, rec, dir, title, videoPath: join(dir, 'zapp.webm'), viewport, asserts: { passed: 0, failed: 0 } }
+        current = { ...launched, rec, dir, title, videoPath: join(dir, 'zapp.webm'), viewport, asserts: { passed: 0, failed: 0 }, filled: new Set() }
       } catch (error) {
         await launched?.browser.close().catch(() => {})
         await rm(dir, { recursive: true, force: true })
@@ -222,7 +247,7 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, la
         session.stopped = true
       }
       const { recording } = session
-      const events = [...recording.events].sort((a, b) => a.offsetMs - b.offsetMs)
+      const events = redactFilled([...recording.events], session.filled).sort((a, b) => a.offsetMs - b.offsetMs)
       const { passed, failed } = session.asserts
       const lines = [`Agent session, verdict ${verdict.toUpperCase()}.`, summary, `Assertions: ${passed} passed, ${failed} failed.`]
       if (recording.warnings.length) lines.push('', ...recording.warnings)

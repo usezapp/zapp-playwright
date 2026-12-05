@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:net'
+import { createServer as createHttpServer } from 'node:http'
 import { createMcp, validate } from '../src/mcp.js'
 
 const config = { url: 'https://zapp.test', token: 'zk_test', workspace: 'w1' }
@@ -35,6 +36,7 @@ test('arguments are validated before a tool runs', async () => {
   assert.match((await call(mcp, 'navigate', { url: 5 })).value, /url must be a string/)
   assert.match((await call(mcp, 'click', { target: { testId: 'x', bogus: 1 } })).value, /target.bogus is not a known argument/)
   assert.match((await call(mcp, 'finish', { verdict: 'maybe', summary: 's' })).value, /verdict must be one of pass, fail/)
+  assert.match((await call(mcp, 'start_session', { url: 'file:///etc/passwd', title: 't' })).value, /Only http\(s\)/)
   assert.match((await call(mcp, 'start_session', { url: 'x', title: 't', viewport: { width: 'wide' } })).value, /viewport.width must be a number/)
   assert.equal((await call(mcp, 'click', { target: { testId: 'x' } })).value, 'No session. Call start_session first.')
   assert.equal(validate({ type: 'object', properties: {} }, 'x'), 'arguments must be an object')
@@ -83,13 +85,29 @@ test('a session against the example app records steps and uploads once, without 
   assert.equal((await call(mcp, 'expect', { url: '/nowhere' })).value.pass, false)
   assert.match((await call(mcp, 'click', { target: { testId: 'absent' } })).value, /Timeout|waiting for/)
 
-  await call(mcp, 'navigate', { url: 'data:text/html,<label>Secret<input></label>' })
+  for (const bad of ['data:text/html,<p>x</p>', 'file:///etc/hosts', 'javascript:alert(1)', 'chrome://version', 'about:srcdoc', 'nonsense']) {
+    const result = await call(mcp, 'navigate', { url: bad })
+    assert.ok(result.error, bad)
+    assert.match(result.value, /allowed|not a valid/)
+  }
+  assert.equal((await call(mcp, 'navigate', { url: 'about:blank' })).error, false)
+
+  // A page that posts what was typed in: the typed value must not reach the report.
+  const form = createHttpServer((request, response) => {
+    if (request.method === 'POST') { request.resume(); return response.end('{}') }
+    response.setHeader('Content-Type', 'text/html')
+    response.end(`<label>Secret<input></label><button onclick="fetch('/save',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({secret:document.querySelector('input').value,keep:'visible'})})">Send</button>`)
+  })
+  await new Promise((resolve) => form.listen(0, '127.0.0.1', resolve))
+  context.after(() => form.close())
+  await call(mcp, 'navigate', { url: `http://127.0.0.1:${form.address().port}/` })
   await call(mcp, 'fill', { target: { label: 'Secret' }, value: 'hunter2-password' })
+  await call(mcp, 'click', { target: { role: 'button', name: 'Send' } })
   await call(mcp, 'press', { key: 'Enter' })
 
   const done = await call(mcp, 'finish', { verdict: 'pass', summary: 'Orders show up.' })
   assert.deepEqual([done.value.url, done.value.verdict, done.value.assertions], ['https://zapp.test/s/e2e', 'pass', { passed: 1, failed: 2 }])
-  assert.match(done.value.summary, /writes: none/)
+  assert.match(done.value.summary, /writes: POST \/save 200/)
 
   assert.equal(uploads.length, 1)
   const { cfg, report } = uploads[0]
@@ -109,6 +127,8 @@ test('a session against the example app records steps and uploads once, without 
   assert.ok(report.events.some((event) => event.category === 'network' && event.data.url.endsWith('/api/orders')))
   assert.ok(report.events.some((event) => event.category === 'console' && event.data.message === 'loading orders'))
   assert.ok(!JSON.stringify(report).includes('hunter2'))
+  const post = report.events.find((event) => event.details?.request?.method === 'POST' && event.data.url.endsWith('/save'))
+  assert.deepEqual(post.details.request.body.value, { secret: '[REDACTED]', keep: 'visible' })
   assert.deepEqual(report.events.map((event) => event.offsetMs), report.events.map((event) => event.offsetMs).sort((a, b) => a - b))
   assert.equal((await call(mcp, 'cancel')).value.cancelled, false, 'the session is over after finish')
 })
