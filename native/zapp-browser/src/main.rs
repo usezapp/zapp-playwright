@@ -7,6 +7,7 @@ mod clean;
 #[cfg(test)]
 mod fake;
 mod locator;
+mod repeat;
 mod session;
 mod tools;
 mod upload;
@@ -34,6 +35,10 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("repeat") {
+        repeat::main().await;
+        return;
+    }
     let mut mcp = tools::Mcp::default();
     let mut input = BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();

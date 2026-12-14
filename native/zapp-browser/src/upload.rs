@@ -61,40 +61,141 @@ fn uuid() -> String {
     format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
 }
 
-/// Uploads one recording and returns its share URL.
-pub async fn upload(url: &str, token: &str, workspace: &str, report: Report) -> Result<String, String> {
-    let api = Api { client: Client::new(), url, token, workspace };
+pub struct Upload {
+    key: String,
+    id: Option<String>,
+    ready_to_finalize: bool,
+}
+
+impl Default for Upload {
+    fn default() -> Self {
+        Self {
+            key: uuid(),
+            id: None,
+            ready_to_finalize: false,
+        }
+    }
+}
+
+pub fn client() -> Client {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("configure HTTP client")
+}
+
+pub async fn publish(
+    url: &str,
+    token: &str,
+    workspace: &str,
+    report: Report,
+    upload: &mut Upload,
+) -> Result<(String, String), String> {
+    let api = Api {
+        client: client(),
+        url,
+        token,
+        workspace,
+    };
     let json_type = "application/json";
-    let draft = api
-        .call(
-            Method::POST,
-            "/api/v1/captures/upload-sessions",
-            json_type,
-            json!({
-                "attachmentType": "video", "captureContentType": "video/webm", "hasDebuggerPayload": true,
-                "title": report.title, "description": report.description, "environment": report.environment,
-            })
-            .to_string()
-            .into_bytes(),
-            Some(uuid()),
+    if upload.id.is_none() {
+        let draft = api
+            .call(
+                Method::POST,
+                "/api/v1/captures/upload-sessions",
+                json_type,
+                json!({
+                    "attachmentType": "video", "captureContentType": "video/webm", "hasDebuggerPayload": true,
+                    "title": report.title, "description": report.description, "environment": report.environment,
+                })
+                .to_string()
+                .into_bytes(),
+                Some(upload.key.clone()),
+            )
+            .await?;
+        let id = draft["bugReportId"]
+            .as_str()
+            .ok_or("upload-sessions: no bugReportId in the response")?;
+        upload.id = Some(url::form_urlencoded::byte_serialize(id.as_bytes()).collect());
+    }
+    let id = upload
+        .id
+        .as_deref()
+        .ok_or("The report draft was not created.")?;
+    if !upload.ready_to_finalize {
+        api.call(
+            Method::PUT,
+            &format!("/api/v1/captures/{id}/upload/capture"),
+            "video/webm",
+            report.video,
+            None,
         )
         .await?;
-    let id = draft["bugReportId"].as_str().ok_or("upload-sessions: no bugReportId in the response")?;
-    let id: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
-    api.call(Method::PUT, &format!("/api/v1/captures/{id}/upload/capture"), "video/webm", report.video, None).await?;
-    let mut payload = json!({ "events": report.events });
-    let rounded = report.duration_ms.round();
-    if rounded > 0.0 {
-        payload["durationMs"] = json!(rounded as i64);
-    }
-    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
-    gzip.write_all(payload.to_string().as_bytes()).map_err(|e| e.to_string())?;
-    let gzipped = gzip.finish().map_err(|e| e.to_string())?;
-    api.call(Method::PUT, &format!("/api/v1/captures/{id}/upload/debugger"), json_type, gzipped, None).await?;
-    let published = api
-        .call(Method::POST, &format!("/api/v1/captures/{id}/finalize"), json_type, json!({ "debuggerContentEncoding": "gzip" }).to_string().into_bytes(), None)
+        let mut payload = json!({ "events": report.events });
+        let rounded = report.duration_ms.round();
+        if rounded > 0.0 {
+            payload["durationMs"] = json!(rounded as i64);
+        }
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+        gzip.write_all(payload.to_string().as_bytes())
+            .map_err(|e| e.to_string())?;
+        let gzipped = gzip.finish().map_err(|e| e.to_string())?;
+        api.call(
+            Method::PUT,
+            &format!("/api/v1/captures/{id}/upload/debugger"),
+            json_type,
+            gzipped,
+            None,
+        )
         .await?;
-    published["shareUrl"].as_str().map(str::to_owned).ok_or_else(|| "finalize: no shareUrl in the response".to_owned())
+        upload.ready_to_finalize = true;
+    }
+    let published = api
+        .call(
+            Method::POST,
+            &format!("/api/v1/captures/{id}/finalize"),
+            json_type,
+            json!({ "debuggerContentEncoding": "gzip" })
+                .to_string()
+                .into_bytes(),
+            None,
+        )
+        .await?;
+    let link = published["shareUrl"]
+        .as_str()
+        .ok_or("finalize: no shareUrl in the response")?;
+    Ok((id.to_owned(), link.to_owned()))
+}
+
+pub async fn save_test(
+    url: &str,
+    token: &str,
+    workspace: &str,
+    id: &str,
+    test: &Value,
+) -> Result<(), String> {
+    let api = Api {
+        client: client(),
+        url,
+        token,
+        workspace,
+    };
+    api.call(
+        Method::PUT,
+        &format!("/api/v1/captures/{id}/browser-test"),
+        "application/json",
+        test.to_string().into_bytes(),
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+async fn upload(url: &str, token: &str, workspace: &str, report: Report) -> Result<String, String> {
+    publish(url, token, workspace, report, &mut Upload::default())
+        .await
+        .map(|(_, link)| link)
 }
 
 #[cfg(test)]

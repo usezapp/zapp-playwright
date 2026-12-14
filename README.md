@@ -109,6 +109,12 @@ runs at a time. `start_session` and `navigate` accept only `http(s)` URLs (and `
 The video shows what is on screen: password fields show dots, but other typed text is visible. Do not type real
 secrets into a session.
 
+For an E2E session in the native MCP server, pass `saveTest: true` to `finish` to attach the browser steps
+and assertions to the report. Check `testCase.status` in the response. If a temporary error returns
+`save_failed`, repeat the same `finish` call while the session is open. Open the report in Zapp Desktop and
+choose **Repeat test** to run the case locally. Desktop prompts for values used by `fill` and uses the
+original target origin.
+
 ### 2b. Tests: the reporter
 
 ```sh

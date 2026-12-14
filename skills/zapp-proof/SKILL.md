@@ -21,8 +21,10 @@ Use this path when the tools `start_session`, `click`, `expect`, `finish` and th
 4. Assert the outcome the change is for, not only that a page loaded: `expect({ target, visible })`,
    `expect({ target, text })` or `expect({ url })`. Each is recorded with pass or fail.
 5. Never type real secrets with `fill`. The video shows typed text, except in password fields.
-6. `finish({ verdict, summary })`. Use `fail` if an expectation that matters failed, and say what failed in the
-   summary. Never retry an expectation with a weaker check just to make it pass.
+6. On a clean E2E session, use `finish({ verdict, summary, saveTest: true })` when the native tool advertises
+   `saveTest`. Use `fail` if an expectation that matters failed, and say what failed in the summary. Run a fresh
+   session to save the final sequence if the exploratory run had a failed browser action. Repeat the same
+   `finish` call on a transient `save_failed` response to attach the case to the existing report.
 7. Put the returned `url` and the verdict at the top of the pull request description.
 
 The tools drive the user's own Chrome and need `ffmpeg` on the PATH. If `start_session` says ffmpeg is missing, tell

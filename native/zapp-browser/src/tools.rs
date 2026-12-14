@@ -47,7 +47,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value)> {
             json!({ "type": "object", "properties": { "target": target, "visible": { "type": "boolean" }, "text": string, "url": string } })),
         ("note", "Say why you are doing the next step. Recorded as a step on the timeline.", json!({ "type": "object", "required": ["text"], "properties": { "text": string } })),
         ("finish", "Stop recording, upload to Zapp and return the report link. Give the verdict and a short summary.",
-            json!({ "type": "object", "required": ["verdict", "summary"], "properties": { "verdict": { "type": "string", "enum": ["pass", "fail"] }, "summary": string } })),
+            json!({ "type": "object", "required": ["verdict", "summary"], "properties": { "verdict": { "type": "string", "enum": ["pass", "fail"] }, "summary": string, "saveTest": { "type": "boolean", "description": "Save the session as a test case for Repeat test in Zapp Desktop." } } })),
         ("cancel", "Throw the session away without uploading.", json!({ "type": "object", "properties": {} })),
     ]
 }
@@ -99,6 +99,12 @@ enum Out {
 #[derive(Default)]
 pub struct Mcp {
     session: Option<Session>,
+    start_url: String,
+    destination: (String, String),
+    steps: Vec<Value>,
+    action_failed: bool,
+    upload: upload::Upload,
+    published: Option<(String, String)>,
 }
 
 struct RpcError(i64, String);
@@ -153,7 +159,22 @@ impl Mcp {
         if let Some(problem) = validate(&schema, &args, "") {
             return Ok(text(format!("Invalid arguments for {name}: {problem}"), true));
         }
-        Ok(match self.run(name, &args).await {
+        let result = self.run(name, &args).await;
+        if let Some(session) = &self.session
+            && session.stopped.is_none()
+            && matches!(name, "navigate" | "click" | "fill" | "press" | "select" | "expect")
+        {
+            if result.is_err() || self.steps.len() >= 100 {
+                self.action_failed = true;
+            } else {
+                let mut args = args;
+                if name == "fill" {
+                    args = json!({ "target": args["target"], "parameter": format!("input-{}", self.steps.len() + 1) });
+                }
+                self.steps.push(json!({ "action": name, "args": args }));
+            }
+        }
+        Ok(match result {
             Ok(Out::Json(value)) => text(value.to_string(), false),
             Ok(Out::Image(data)) => json!({ "content": [{ "type": "image", "data": data, "mimeType": "image/png" }] }),
             Err(message) => text(message, true),
@@ -219,7 +240,7 @@ impl Mcp {
                 self.session()?.rec.mark(&format!("Note: {}", string("text")), false);
                 Ok(Out::Json(json!({ "noted": true })))
             }
-            "finish" => self.finish(&string("verdict"), &string("summary")).await.map(Out::Json),
+            "finish" => self.finish(&string("verdict"), &string("summary"), args["saveTest"].as_bool() == Some(true)).await.map(Out::Json),
             "cancel" => Ok(Out::Json(match self.session.take() {
                 Some(session) => {
                     session.cancel().await;
@@ -237,7 +258,7 @@ impl Mcp {
             return Err("A session is already running. Call finish or cancel first.".to_owned());
         }
         check_url(&url)?;
-        auth::resolve_config(env).await?.require()?; // fail before opening a browser
+        let (server, _, workspace) = auth::resolve_config(env).await?.require()?;
         let size = |key: &str, default: u32| args["viewport"][key].as_f64().map_or(default, |value| value.clamp(100.0, 4000.0) as u32);
         let viewport = (size("width", 1280), size("height", 720));
         let dir = session::temp_dir()?;
@@ -248,14 +269,21 @@ impl Mcp {
                 return Err(error);
             }
         }
+        self.destination = (server, workspace);
+        self.start_url = url.clone();
+        self.steps.clear();
+        self.upload = upload::Upload::default();
+        self.published = None;
         let page = self.session()?.page.clone();
-        self.step_raw(&format!("goto {url}"), async move {
+        let result = self.step_raw(&format!("goto {url}"), async move {
             page.goto(url.as_str()).await.map_err(err)?;
             let mut result = url_result(&page).await;
             result["started"] = json!(true);
             Ok(result)
         })
-        .await
+        .await;
+        self.action_failed = result.is_err();
+        result
     }
 
     /// Runs `work` and puts it on the timeline as an `action.api` step, with the failure if it fails.
@@ -316,9 +344,12 @@ impl Mcp {
         })
     }
 
-    async fn finish(&mut self, verdict: &str, summary: &str) -> Result<Value, String> {
+    async fn finish(&mut self, verdict: &str, summary: &str, save_test: bool) -> Result<Value, String> {
         let session = self.session.as_mut().ok_or("No session. Call start_session first.")?;
         let (url, token, workspace) = auth::resolve_config(env).await?.require()?;
+        if self.destination != (url.clone(), workspace.clone()) {
+            return Err("Restore the Zapp server and workspace that started this session.".to_owned());
+        }
         if session.stopped.is_none() {
             session.rec.mark(&format!("Verdict {}: {summary}", verdict.to_uppercase()), verdict == "fail");
             session.stop().await?;
@@ -338,19 +369,40 @@ impl Mcp {
             "windowWidth": session.viewport.0, "windowHeight": session.viewport.1, "timezone": recording.timezone,
         });
         let summary_line = network_summary(&events);
-        let report = Report {
-            title: format!("{} · {}", verdict.to_uppercase(), session.title).chars().take(300).collect(),
-            description: lines.join("\n").chars().take(11_000).collect(),
-            environment,
-            video: std::fs::read(&session.video_path).map_err(err)?,
-            events,
-            duration_ms: recording.duration_ms as f64,
-        };
-        let link = upload::upload(&url, &token, &workspace, report).await?;
+        if self.published.is_none() {
+            let report = Report {
+                title: format!("{} · {}", verdict.to_uppercase(), session.title).chars().take(300).collect(),
+                description: lines.join("\n").chars().take(11_000).collect(),
+                environment,
+                video: std::fs::read(&session.video_path).map_err(err)?,
+                events,
+                duration_ms: recording.duration_ms as f64,
+            };
+            self.published = Some(upload::publish(&url, &token, &workspace, report, &mut self.upload).await?);
+        }
+        let (id, link) = self.published.clone().ok_or("The report was not published.")?;
+        let mut result = json!({ "url": link, "verdict": verdict, "assertions": { "passed": passed, "failed": failed }, "summary": summary_line });
+        if save_test {
+            let test = json!({
+                "version": 1, "name": session.title, "url": self.start_url,
+                "viewport": { "width": session.viewport.0, "height": session.viewport.1 }, "steps": self.steps,
+            });
+            if self.action_failed || passed + failed == 0 || crate::repeat::contains_input(&test, &session.filled) {
+                result["testCase"] = json!({ "status": "not_saved", "message": "Record a clean session with an assertion and keep entered values out of the saved arguments." });
+            } else {
+                match upload::save_test(&url, &token, &workspace, &id, &test).await {
+                    Ok(()) => result["testCase"] = json!({ "status": "saved" }),
+                    Err(error) => {
+                        result["testCase"] = json!({ "status": "save_failed", "message": error });
+                        return Ok(result);
+                    }
+                }
+            }
+        }
         if let Some(session) = self.session.take() {
             let _ = std::fs::remove_dir_all(&session.dir);
         }
-        Ok(json!({ "url": link, "verdict": verdict, "assertions": { "passed": passed, "failed": failed }, "summary": summary_line }))
+        Ok(result)
     }
 }
 

@@ -421,7 +421,7 @@ pub async fn ffmpeg_present() -> Result<(), String> {
 }
 
 /// Closes Chrome, and kills it if it does not leave in five seconds.
-async fn close_browser(browser: &mut Browser) {
+pub(crate) async fn close_browser(browser: &mut Browser) {
     let closed = tokio::time::timeout(Duration::from_secs(5), async {
         let _ = browser.close().await;
         let _ = browser.wait().await;
