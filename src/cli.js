@@ -6,6 +6,7 @@ import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { DEFAULT_URL, credentialsPath, fresh, login, logout, setWorkspace } from './auth.js'
+import { exportTest, repeatTest } from './repeat.js'
 
 // The Rust MCP server: ZAPP_BROWSER_BIN, else the release build next to this package. ponytail: add a prebuilt
 // per-platform path here when the release pipeline ships binaries.
@@ -23,13 +24,21 @@ const HELP = `zapp-playwright <command>
   workspace [id]                              List your workspaces, or switch to one
   mcp                                         Run the MCP server (stdio) so an agent can record proof sessions
                                               (native zapp-browser with your Chrome and ffmpeg when built; else Playwright's Chromium)
+  export-test <report-id> --output <file>      Save a test from your selected Zapp workspace
+  repeat <file> [--target-origin <origin>]     Run a saved test headlessly and exit nonzero unless it passes
 
-ZAPP_URL, ZAPP_TOKEN and ZAPP_WORKSPACE override the stored sign-in (for CI).`
+ZAPP_URL, ZAPP_TOKEN and ZAPP_WORKSPACE override the stored sign-in.
+ZAPP_REPEAT_INPUTS holds the JSON object of parameter values for repeat.`
 
 async function main([command, ...rest]) {
   const { values, positionals } = parseArgs({
     args: rest, allowPositionals: true,
-    options: { url: { type: 'string' }, workspace: { type: 'string' } },
+    options: {
+      url: { type: 'string' },
+      workspace: { type: 'string' },
+      output: { type: 'string' },
+      'target-origin': { type: 'string' },
+    },
   })
   switch (command) {
     case 'login': {
@@ -57,6 +66,23 @@ async function main([command, ...rest]) {
       const { items, current } = await setWorkspace(positionals[0])
       if (positionals[0]) console.log(`Workspace is now ${positionals[0]}.`)
       else for (const item of items) console.log(`${item.id === current ? '*' : ' '} ${item.id}  ${item.name}  (${item.role})`)
+      return
+    }
+    case 'export-test': {
+      if (positionals.length !== 1 || !values.output) {
+        throw new Error('Use export-test <report-id> --output <file>.')
+      }
+      await exportTest(positionals[0], values.output, { url: values.url })
+      console.log('Saved test exported.')
+      return
+    }
+    case 'repeat': {
+      if (positionals.length !== 1) throw new Error('Use repeat <file> [--target-origin <origin>].')
+      const binary = nativeBinary()
+      if (!binary) throw new Error('Build zapp-browser with bun run build:native or set ZAPP_BROWSER_BIN.')
+      const result = await repeatTest(binary, positionals[0], values['target-origin'])
+      console.log(JSON.stringify(result))
+      if (result.status !== 'passed') process.exitCode = 1
       return
     }
     case 'mcp': {

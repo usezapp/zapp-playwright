@@ -1,0 +1,140 @@
+name: Run Zapp verification
+
+on:
+  workflow_call:
+    inputs:
+      repeat-ref:
+        required: true
+        type: string
+      shadow-ref:
+        required: true
+        type: string
+      test-file:
+        required: true
+        type: string
+      web-origin:
+        required: true
+        type: string
+      candidate-api-origin:
+        required: true
+        type: string
+      zapp-api-origin:
+        required: true
+        type: string
+      zapp-public-origin:
+        required: true
+        type: string
+      workspace:
+        required: true
+        type: string
+      reproduction:
+        required: true
+        type: string
+      baseline-version:
+        required: true
+        type: number
+      app-client-id:
+        required: true
+        type: string
+    secrets:
+      tooling-read-token:
+        required: true
+      zapp-session:
+        required: true
+      repeat-inputs:
+        required: false
+      shadow-headers:
+        required: false
+      app-private-key:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    if: ${{ github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      repeat: ${{ steps.repeat.outputs.status }}
+      shadow: ${{ steps.shadow.outputs.status }}
+      evidence-url: ${{ steps.shadow.outputs.evidence-url }}
+    steps:
+      - name: Require pinned tooling revisions
+        env:
+          REPEAT_REF: ${{ inputs.repeat-ref }}
+          SHADOW_REF: ${{ inputs.shadow-ref }}
+        run: |
+          [[ "$REPEAT_REF" =~ ^[0-9a-f]{40}$ && "$SHADOW_REF" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: definitions
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: usezapp/zapp-playwright
+          ref: ${{ inputs.repeat-ref }}
+          token: ${{ secrets.tooling-read-token }}
+          path: repeat
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: usezapp/zapp-desktop
+          ref: ${{ inputs.shadow-ref }}
+          token: ${{ secrets.tooling-read-token }}
+          path: shadow
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - name: Build native Repeat Test runner
+        working-directory: repeat
+        run: cargo build --locked --release --manifest-path native/zapp-browser/Cargo.toml
+      - name: Install Shadow runner dependencies
+        working-directory: shadow
+        run: bun install --frozen-lockfile
+      - name: Repeat browser test
+        id: repeat
+        env:
+          TEST_FILE: ${{ inputs.test-file }}
+          WEB_ORIGIN: ${{ inputs.web-origin }}
+          ZAPP_REPEAT_INPUTS: ${{ secrets.repeat-inputs || '{}' }}
+        run: |
+          test_file="$(realpath -e "definitions/$TEST_FILE")"
+          [[ "$test_file" == "$GITHUB_WORKSPACE/definitions/"* ]]
+          if node repeat/src/cli.js repeat "$test_file" --target-origin "$WEB_ORIGIN"; then
+            printf 'status=passed\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'status=failed\n' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Compare and publish Shadow Replay
+        id: shadow
+        working-directory: shadow
+        env:
+          ZAPP_URL: ${{ inputs.zapp-api-origin }}
+          ZAPP_TOKEN: ${{ secrets.zapp-session }}
+          ZAPP_WORKSPACE: ${{ inputs.workspace }}
+          ZAPP_SHADOW_REPRODUCTION: ${{ inputs.reproduction }}
+          ZAPP_SHADOW_BASELINE_VERSION: ${{ inputs.baseline-version }}
+          ZAPP_SHADOW_TARGET_ORIGIN: ${{ inputs.candidate-api-origin }}
+          ZAPP_SHADOW_HEADERS: ${{ secrets.shadow-headers || '{}' }}
+          ZAPP_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          status=failed
+          if result="$(bun run src/ci/shadow.ts)"; then status=passed; fi
+          evidence="$(jq -er '.evidenceUrl // empty | select(type == "string")' <<< "$result" || true)"
+          [[ "$evidence" != *$'\n'* && "$evidence" != *$'\r'* ]]
+          printf 'status=%s\nevidence-url=%s\n' "$status" "$evidence" >> "$GITHUB_OUTPUT"
+  verify:
+    if: ${{ always() && !cancelled() && needs.run.result != 'skipped' }}
+    needs: run
+    uses: ./.github/workflows/verification-check.yml
+    with:
+      app-client-id: ${{ inputs.app-client-id }}
+      commit-sha: ${{ github.event.pull_request.head.sha || github.sha }}
+      test-result: ${{ needs.run.result == 'success' && needs.run.outputs.repeat || 'failed' }}
+      shadow-result: ${{ needs.run.result == 'success' && needs.run.outputs.shadow || 'failed' }}
+      zapp-origin: ${{ inputs.zapp-public-origin }}
+      evidence-url: ${{ needs.run.outputs.evidence-url }}
+    secrets:
+      app-private-key: ${{ secrets.app-private-key }}

@@ -153,6 +153,85 @@ FAIL  shows the receipt  https://zapp.example/s/6751…
       Timed out 5000ms waiting for expect(locator).toBeVisible()
 ```
 
+## Repeat a saved test in CI
+
+Export the report's saved test with a signed-in Zapp session and the report workspace selected. The export is for
+reviewed test definitions. Keep fill values in CI secrets and review URLs, selectors, and assertions before adding the
+file to the repository.
+
+```sh
+node src/cli.js export-test "$REPORT_ID" --output checkout-test.json
+bun run build:native
+node src/cli.js repeat checkout-test.json --target-origin "$CANDIDATE_ORIGIN"
+```
+
+Install Chrome or Chromium on the runner. Copy the native binary build to the runner or point
+`ZAPP_BROWSER_BIN` at it. Set `ZAPP_REPEAT_INPUTS` to a JSON object mapping each `input-N` in the saved steps to
+its string value. The runner prints a JSON verdict with numeric execution metadata and exits nonzero unless the test
+passed. Point the command at the test deployment for the commit under review. A Playwright CI job can run it as a
+separate step or invoke the same command from a spec.
+
+## Shadow Replay as a GitHub PR check
+
+The [Desktop checkout](https://github.com/usezapp/zapp-desktop) contains the headless Shadow runner. It uses the
+workspace reproduction, recorded responses, pinned baseline version and ignore rules, and the same evidence
+sanitization as Desktop. Run it from that checkout once the candidate API is ready.
+
+```sh
+bun install --frozen-lockfile
+bun run src/ci/shadow.ts
+```
+
+| Input | Value |
+| --- | --- |
+| `ZAPP_URL` | Origin of the Zapp Manager API |
+| `ZAPP_TOKEN` | Fresh bearer session for the automation user whose active workspace owns the reproduction |
+| `ZAPP_WORKSPACE` | ID of that workspace |
+| `ZAPP_SHADOW_REPRODUCTION` | Saved reproduction ID |
+| `ZAPP_SHADOW_BASELINE_VERSION` | Expected current workspace baseline version |
+| `ZAPP_SHADOW_TARGET_ORIGIN` | Isolated API deployment for this PR, with no path |
+| `ZAPP_SHADOW_HEADERS` | Optional JSON object of header overrides for the candidate, stored as a secret |
+| `ZAPP_COMMIT_SHA` | Full SHA of the tested PR head or push |
+
+Renew the Zapp session for the job. A capture-only PAT can upload Playwright reports and lacks access to read the
+reproduction or publish Shadow verification. Use test data and explicit candidate credentials for replayed requests.
+The script prints the verdict and the workspace evidence link. A changed response, incomplete comparison, failed
+publication, or superseded baseline fails CI.
+
+Call the [reusable verification workflow](.github/workflows/verify.yml) after your pipeline brings up the exact PR
+deployment. The saved browser test comes from the PR base commit. Provide reviewed SHA pins for the tooling
+repositories and a token with read access to those repositories. The App private key is used in the separate
+[check publishing job](.github/workflows/verification-check.yml).
+
+```yaml
+verify:
+  needs: [preview]
+  uses: usezapp/zapp-playwright/.github/workflows/verify.yml@main
+  with:
+    repeat-ref: ${{ vars.ZAPP_REPEAT_REF }}
+    shadow-ref: ${{ vars.ZAPP_SHADOW_REF }}
+    test-file: tests/zapp/checkout.json
+    web-origin: ${{ needs.preview.outputs.web-origin }}
+    candidate-api-origin: ${{ needs.preview.outputs.api-origin }}
+    zapp-api-origin: ${{ vars.ZAPP_API_ORIGIN }}
+    zapp-public-origin: ${{ vars.ZAPP_PUBLIC_ORIGIN }}
+    workspace: ${{ vars.ZAPP_WORKSPACE }}
+    reproduction: ${{ vars.ZAPP_SHADOW_REPRODUCTION }}
+    baseline-version: ${{ fromJSON(vars.ZAPP_SHADOW_BASELINE_VERSION) }}
+    app-client-id: ${{ vars.ZAPP_GITHUB_APP_CLIENT_ID }}
+  secrets:
+    tooling-read-token: ${{ secrets.ZAPP_TOOLING_READ_TOKEN }}
+    zapp-session: ${{ secrets.ZAPP_CI_SESSION }}
+    repeat-inputs: ${{ secrets.ZAPP_REPEAT_INPUTS }}
+    shadow-headers: ${{ secrets.ZAPP_SHADOW_HEADERS }}
+    app-private-key: ${{ secrets.ZAPP_GITHUB_APP_PRIVATE_KEY }}
+```
+
+Install the GitHub App on the target repository with **Checks → Read and write** and run the verification once.
+Then select **Zapp / Verify** from that app as a required check in the target repository's ruleset. Maintain the
+caller workflow on a protected ref and use the tested branch's exact candidate deployment. Give work from forks a
+separate unprivileged workflow when needed.
+
 ## What is recorded
 
 - Video of the page (`page.screencast`), with clicks and fills marked.

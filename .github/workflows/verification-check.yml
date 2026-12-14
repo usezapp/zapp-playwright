@@ -1,0 +1,113 @@
+name: Publish Zapp verification
+
+on:
+  workflow_call:
+    inputs:
+      app-client-id:
+        required: true
+        type: string
+      commit-sha:
+        required: true
+        type: string
+      test-result:
+        required: true
+        type: string
+      shadow-result:
+        required: true
+        type: string
+      zapp-origin:
+        required: true
+        type: string
+      evidence-url:
+        required: false
+        type: string
+    secrets:
+      app-private-key:
+        required: true
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: zapp-verification-${{ github.run_id }}
+    steps:
+      - name: Get a repository-scoped GitHub App token
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ inputs.app-client-id }}
+          private-key: ${{ secrets.app-private-key }}
+          permission-checks: write
+      - name: Publish check on the tested commit
+        env:
+          CHECK_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          CHECK_SHA: ${{ inputs.commit-sha }}
+          REPEAT_RESULT: ${{ inputs.test-result }}
+          SHADOW_RESULT: ${{ inputs.shadow-result }}
+          EVIDENCE_URL: ${{ inputs.evidence-url }}
+          ZAPP_ORIGIN: ${{ inputs.zapp-origin }}
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs'
+          const env = process.env
+          const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'))
+          const sha = event.pull_request?.head?.sha ?? env.GITHUB_SHA
+          if (!/^[\da-f]{40}$/i.test(env.CHECK_SHA) || sha !== env.CHECK_SHA) {
+            throw new Error('The verification result must belong to this workflow’s commit.')
+          }
+          if (event.pull_request && event.pull_request.head.repo.full_name !== env.GITHUB_REPOSITORY) {
+            throw new Error('The verification workflow requires a trusted branch in this repository.')
+          }
+          const name = 'Zapp / Verify'
+          const externalId = `zapp-verification/${env.GITHUB_RUN_ID}`
+          const repeat = env.REPEAT_RESULT === 'passed'
+          const shadow = env.SHADOW_RESULT === 'passed'
+          const repository = `/repos/${env.GITHUB_REPOSITORY}`
+          let evidence
+          if (env.EVIDENCE_URL) {
+            const url = new URL(env.EVIDENCE_URL)
+            const zapp = new URL(env.ZAPP_ORIGIN)
+            if (url.protocol !== 'https:' || url.origin !== zapp.origin || url.username || url.password ||
+                url.search || url.hash || !/^\/(?:app\/)?verification\/[\da-f-]{36}$/i.test(url.pathname)) {
+              throw new Error('Verification evidence must be an HTTPS link on the configured Zapp origin.')
+            }
+            evidence = url.href
+          }
+          const passed = repeat && shadow && Boolean(evidence)
+          const call = async (path, method = 'GET', body) => {
+            const response = await fetch(new URL(path, env.GITHUB_API_URL), {
+              method,
+              redirect: 'error',
+              headers: {
+                Accept: 'application/vnd.github+json',
+                Authorization: `Bearer ${env.CHECK_TOKEN}`,
+                'Content-Type': 'application/json',
+              },
+              body: body && JSON.stringify(body),
+              signal: AbortSignal.timeout(15_000),
+            })
+            if (!response.ok) throw new Error(`GitHub Checks API returned HTTP ${response.status}.`)
+            return response.json()
+          }
+          const query = new URLSearchParams({ check_name: name, filter: 'all', per_page: '100' })
+          const checks = await call(`${repository}/commits/${sha}/check-runs?${query}`)
+          const existing = checks.check_runs.find(check => check.app?.slug === env.APP_SLUG && check.external_id === externalId)
+          const body = {
+            name,
+            external_id: externalId,
+            status: 'completed',
+            conclusion: passed ? 'success' : 'failure',
+            ...(evidence ? { details_url: evidence } : {}),
+            output: {
+              title: passed ? 'Zapp verification passed' : 'Zapp verification did not pass',
+              summary: `Repeat Test: ${repeat ? 'passed' : 'did not pass'}\n\nShadow Replay: ${shadow ? 'passed' : 'did not pass'}`,
+            },
+          }
+          if (existing) await call(`${repository}/check-runs/${existing.id}`, 'PATCH', body)
+          else await call(`${repository}/check-runs`, 'POST', { ...body, head_sha: sha })
+          if (!passed) process.exitCode = 1
+          JS
