@@ -13,6 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
+      ZAPP_STAGING_ORIGIN: https://7rfq6.usezapp.app
       ZAPP_BROWSER_BIN: ${{ github.workspace }}/native/zapp-browser/target/debug/zapp-browser
     steps:
       - uses: actions/checkout@v4
@@ -20,14 +21,14 @@ jobs:
           persist-credentials: false
       - name: Build browser runner
         run: cargo build --locked --manifest-path native/zapp-browser/Cargo.toml
-      - name: Repeat public Zapp sign-in smoke test
-        run: node src/cli.js repeat example/zapp-login-repeat.json
+      - name: Repeat Zapp staging sign-in smoke test
+        run: node src/cli.js repeat example/zapp-login-repeat.json --target-origin "$ZAPP_STAGING_ORIGIN"
       - name: Verify a failed assertion returns exit code 1
         run: |
           test_file="$RUNNER_TEMP/failing-repeat.json"
           jq '.steps[0].args.text = "Intentional failure for Repeat Test pilot"' example/zapp-login-repeat.json > "$test_file"
           code=0
-          result="$(node src/cli.js repeat "$test_file")" || code=$?
+          result="$(node src/cli.js repeat "$test_file" --target-origin "$ZAPP_STAGING_ORIGIN")" || code=$?
           printf '%s\n' "$result"
           [[ "$code" -eq 1 ]]
           jq -e '.status == "failed" and .assertionsPassed == 0' <<< "$result"
