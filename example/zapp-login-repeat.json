@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "url": "https://usezapp.app/app/auth/login",
+  "viewport": { "width": 1280, "height": 800 },
+  "steps": [
+    {
+      "action": "expect",
+      "args": { "target": { "selector": "main h1, h1" }, "text": "Welcome back" }
+    }
+  ]
+}
