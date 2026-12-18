@@ -301,11 +301,10 @@ export function pickWorkspace(items, id) {
 // Signs in through the browser and stores the credentials. `open`, `choose` and `log` are injectable for tests.
 export async function login({ url = DEFAULT_URL, workspace, open = openBrowser, choose = promptWorkspace, log = (line) => console.error(line), timeoutMs = LOGIN_TIMEOUT_MS } = {}) {
   const base = serverBase(url)
-  const origin = new URL(base).origin
   const previous = await loadCredentials()
   let meta
   try {
-    meta = await discover(origin)
+    meta = await discover(new URL(base).origin) // discovery lives at the host root; the API lives under `base`
   } catch (error) {
     if (error.status !== 404) throw error
     return loginThroughWeb(base, { workspace, open, choose, log, timeoutMs })
@@ -315,9 +314,9 @@ export async function login({ url = DEFAULT_URL, workspace, open = openBrowser, 
   const receiver = loopback(state, timeoutMs)
   try {
     const redirectUri = await receiver.redirectUri
-    let clientId = previous.clients?.[origin]
+    let clientId = previous.clients?.[base]
     if (!clientId) {
-      if (!meta.registration_endpoint) throw new Error(`${origin} does not allow client registration`)
+      if (!meta.registration_endpoint) throw new Error(`${base} does not allow client registration`)
       const registered = await readJson(await fetch(meta.registration_endpoint, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ client_name: 'zapp-playwright', redirect_uris: [redirectUri] }),
@@ -333,12 +332,12 @@ export async function login({ url = DEFAULT_URL, workspace, open = openBrowser, 
       grant_type: 'authorization_code', code, redirect_uri: redirectUri, client_id: clientId, code_verifier: verifier,
     })
     if (!tokens.access_token) throw new Error('token request: no access_token in the response')
-    const items = await listWorkspaces({ url: origin, token: tokens.access_token })
+    const items = await listWorkspaces({ url: base, token: tokens.access_token })
     if (!items.length) throw new Error('your account has no workspace')
     const picked = workspace ? pickWorkspace(items, workspace) : items.length === 1 ? items[0] : await choose(items)
     const credentials = {
-      ...stored(origin, tokens), token_endpoint: meta.token_endpoint, workspace: { id: picked.id, name: picked.name },
-      ...(tokens.email ? { email: tokens.email } : {}), clients: { ...previous.clients, [origin]: clientId },
+      ...stored(base, tokens), token_endpoint: meta.token_endpoint, workspace: { id: picked.id, name: picked.name },
+      ...(tokens.email ? { email: tokens.email } : {}), clients: { ...previous.clients, [base]: clientId },
     }
     await saveCredentials(credentials)
     return credentials
