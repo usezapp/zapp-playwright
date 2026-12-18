@@ -18,7 +18,7 @@ import { createInterface } from 'node:readline/promises'
 
 export const DEFAULT_URL = 'https://usezapp.app/app'
 export const SCOPE = 'capture mcp'
-export const LOGIN_HINT = 'Run `npx @usezapp/playwright login` first'
+export const LOGIN_HINT = 'Run `bunx @usezapp/playwright login` first'
 
 const REFRESH_MARGIN_MS = 60_000
 const LOGIN_TIMEOUT_MS = 5 * 60_000
@@ -206,13 +206,13 @@ function extensionLoopback(state, timeoutMs) {
     response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }).end('Signed in. Return to the terminal.')
     settle({ token: session.token, userId: session.userId, expiresAt })
   })
-  const timer = setTimeout(() => settle.reject(new Error('timed out waiting for sign-in from the Zapp extension')), timeoutMs)
+  const timer = setTimeout(() => settle.reject(new Error('timed out waiting for sign-in from the Zapp login page')), timeoutMs)
   const callback = new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}/callback`)))
   const close = () => { clearTimeout(timer); server.close(); server.closeAllConnections() }
   return { callback, result, close }
 }
 
-async function loginThroughExtension(base, { workspace, open, choose, log, timeoutMs }) {
+async function loginThroughWeb(base, { workspace, open, choose, log, timeoutMs }) {
   const config = await readJson(await fetch(serverPath(base, '/api/v1/config'), { redirect: 'error' }), 'Zapp server config')
   const web = serverBase(config.webOrigin)
   const state = randomString(16)
@@ -220,10 +220,10 @@ async function loginThroughExtension(base, { workspace, open, choose, log, timeo
   try {
     const callback = await receiver.callback
     const target = new URL(serverPath(web, '/login'))
-    target.searchParams.set('ref', 'extension')
+    target.searchParams.set('ref', 'cli')
     target.searchParams.set('state', state)
     target.searchParams.set('mcp_callback', callback)
-    log(`Opening the Zapp sign-in page used by the extension. If it does not open, visit:\n${target.href}`)
+    log(`Opening the Zapp sign-in page. If it does not open, visit:\n${target.href}`)
     open(target.href)
     const session = await receiver.result
     const sessionResponse = await readJson(await fetch(serverPath(base, '/api/v1/session'), {
@@ -308,7 +308,7 @@ export async function login({ url = DEFAULT_URL, workspace, open = openBrowser, 
     meta = await discover(origin)
   } catch (error) {
     if (error.status !== 404) throw error
-    return loginThroughExtension(base, { workspace, open, choose, log, timeoutMs })
+    return loginThroughWeb(base, { workspace, open, choose, log, timeoutMs })
   }
   const { verifier, challenge } = pkce()
   const state = randomString(16)

@@ -47,7 +47,7 @@ test('start_session says to sign in when there is no sign-in, without opening a 
   const mcp = createMcp({ getConfig: async () => ({}), launchBrowser: () => assert.fail('no browser') })
   const result = await call(mcp, 'start_session', { url: 'http://x.test', title: 't' })
   assert.ok(result.error)
-  assert.match(result.value, /Run `npx @zapp\/playwright login` first/)
+  assert.match(result.value, /Run `bunx @usezapp\/playwright login` first/)
 })
 
 async function freePort() {

@@ -10,7 +10,7 @@ Two ways in:
 - **Playwright tests (reporter):** run a spec in CI or locally; each test uploads and prints one line.
 
 Requires Node 20+. The reporter needs `@playwright/test` 1.59 or newer (the Screencast API) and a Chromium install
-(`npx playwright install chromium`). The agent path (the native `zapp-browser` server, below) needs no Playwright
+(`bunx playwright install chromium`). The agent path (the native `zapp-browser` server, below) needs no Playwright
 browsers: it uses an installed Chrome, Chromium or Edge, and `ffmpeg` on the PATH to encode the video.
 
 ## Quick start
@@ -18,21 +18,20 @@ browsers: it uses an installed Chrome, Chromium or Edge, and `ffmpeg` on the PAT
 ### 1. Sign in
 
 ```sh
-npx @usezapp/playwright login
+bunx @usezapp/playwright login
 ```
 
-Your browser opens the same Zapp sign-in page used by the browser extension. Sign in as usual; the CLI receives the
-short-lived session through a one-time IPv4 loopback callback, verifies it with the server, and stores credentials in
-`~/.config/zapp/credentials.json` (readable only by you). OAuth-issued credentials refresh automatically; extension-issued
-sessions must be signed in again after expiry. The installed Zapp extension must include MCP callback support for this
-handoff; older versions can still sign in to the extension but cannot complete CLI login.
+Your browser opens Zapp's sign-in page. After you sign in, Zapp creates a separate CLI session and returns it through
+an ephemeral IPv4 loopback callback bound to `127.0.0.1`; no browser extension is required. The CLI verifies the session
+with the server and stores credentials in `~/.config/zapp/credentials.json` (readable only by you). OAuth-issued
+credentials refresh automatically; CLI sessions must be signed in again after expiry.
 
 ```sh
-npx @usezapp/playwright login --url https://zapp.example.com   # another Zapp server (default https://usezapp.app/app)
-npx @usezapp/playwright login --workspace <id>                 # skip the workspace question
-npx @usezapp/playwright whoami                                 # server, email if known, workspace
-npx @usezapp/playwright workspace                              # list workspaces; `workspace <id>` switches
-npx @usezapp/playwright logout
+bunx @usezapp/playwright login --url https://zapp.example.com   # another Zapp server (default https://usezapp.app/app)
+bunx @usezapp/playwright login --workspace <id>                 # skip the workspace question
+bunx @usezapp/playwright whoami                                 # server, email if known, workspace
+bunx @usezapp/playwright workspace                              # list workspaces; `workspace <id>` switches
+bunx @usezapp/playwright logout
 ```
 
 ### 2a. Agents: add the MCP server
@@ -40,7 +39,7 @@ npx @usezapp/playwright logout
 Claude Code:
 
 ```sh
-claude mcp add zapp-playwright -- npx @usezapp/playwright mcp
+claude mcp add zapp-playwright -- bunx @usezapp/playwright mcp
 ```
 
 Cursor (`.cursor/mcp.json`) or VS Code (`.vscode/mcp.json`, with `"servers"` instead of `"mcpServers"`):
@@ -48,7 +47,7 @@ Cursor (`.cursor/mcp.json`) or VS Code (`.vscode/mcp.json`, with `"servers"` ins
 ```json
 {
   "mcpServers": {
-    "zapp-playwright": { "command": "npx", "args": ["@usezapp/playwright", "mcp"] }
+    "zapp-playwright": { "command": "bunx", "args": ["@usezapp/playwright", "mcp"] }
   }
 }
 ```
@@ -57,11 +56,11 @@ Codex (`~/.codex/config.toml`):
 
 ```toml
 [mcp_servers.zapp-playwright]
-command = "npx"
+command = "bunx"
 args = ["@usezapp/playwright", "mcp"]
 ```
 
-If you are not signed in, the tools answer: "Run `npx @usezapp/playwright login` first". Set `ZAPP_HEADED=1` in the
+If you are not signed in, the tools answer: "Run `bunx @usezapp/playwright login` first". Set `ZAPP_HEADED=1` in the
 server's environment to watch the browser window.
 
 `zapp-playwright mcp` runs the native server `native/zapp-browser` (Rust, chromiumoxide) when it is built and `ffmpeg`

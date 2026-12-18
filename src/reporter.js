@@ -145,7 +145,7 @@ export default class ZappReporter {
       const missing = Object.entries({ ZAPP_URL: 'url', ZAPP_TOKEN: 'token', ZAPP_WORKSPACE: 'workspace' })
         .filter(([, key]) => !config[key]).map(([name]) => name)
       if (!missing.length) return config
-      console.log(`zapp: not uploading, run \`npx @usezapp/playwright login\` or set ${missing.join(', ')}`)
+      console.log(`zapp: not uploading, run \`bunx @usezapp/playwright login\` or set ${missing.join(', ')}`)
     } catch (error) {
       console.log(`zapp: not uploading, ${error.message}`)
     }
