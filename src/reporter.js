@@ -85,7 +85,9 @@ export function reportText(test, result, recording) {
 }
 
 async function call(config, path, init) {
-  const response = await fetch(new URL(path, config.url), {
+  const base = new URL(config.url)
+  const endpoint = `${base.origin}${base.pathname.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`
+  const response = await fetch(endpoint, {
     ...init,
     headers: { Authorization: `Bearer ${config.token}`, 'X-Zapp-Workspace': config.workspace, ...init.headers },
   })

@@ -21,11 +21,14 @@ browsers: it uses an installed Chrome, Chromium or Edge, and `ffmpeg` on the PAT
 npx @zapp/playwright login
 ```
 
-Your browser opens on Zapp, you sign in as usual, and the credentials are stored in
-`~/.config/zapp/credentials.json` (readable only by you). Tokens refresh automatically.
+Your browser opens the same Zapp sign-in page used by the browser extension. Sign in as usual; the CLI receives the
+short-lived session through a one-time IPv4 loopback callback, verifies it with the server, and stores credentials in
+`~/.config/zapp/credentials.json` (readable only by you). OAuth-issued credentials refresh automatically; extension-issued
+sessions must be signed in again after expiry. The installed Zapp extension must include MCP callback support for this
+handoff; older versions can still sign in to the extension but cannot complete CLI login.
 
 ```sh
-npx @zapp/playwright login --url https://zapp.example.com   # another Zapp server (default https://usezapp.app)
+npx @zapp/playwright login --url https://zapp.example.com   # another Zapp server (default https://usezapp.app/app)
 npx @zapp/playwright login --workspace <id>                 # skip the workspace question
 npx @zapp/playwright whoami                                 # server, email if known, workspace
 npx @zapp/playwright workspace                              # list workspaces; `workspace <id>` switches

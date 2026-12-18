@@ -16,7 +16,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 
-export const DEFAULT_URL = 'https://usezapp.app'
+export const DEFAULT_URL = 'https://usezapp.app/app'
 export const SCOPE = 'capture mcp'
 export const LOGIN_HINT = 'Run `npx @zapp/playwright login` first'
 
@@ -98,7 +98,11 @@ async function withLock(task) {
 async function readJson(response, what) {
   let data = {}
   try { data = await response.json() } catch { /* keep the status */ }
-  if (!response.ok) throw new Error(`${what}: ${data.error_description ?? data.error ?? data.message ?? `HTTP ${response.status}`}`)
+  if (!response.ok) {
+    const error = new Error(`${what}: ${data.error_description ?? data.error ?? data.message ?? `HTTP ${response.status}`}`)
+    error.status = response.status
+    throw error
+  }
   return data
 }
 
@@ -116,8 +120,18 @@ export async function discover(origin) {
   return meta
 }
 
+export const serverBase = (value) => {
+  const url = new URL(value)
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new Error('Use a Zapp server URL without credentials, query or fragment.')
+  }
+  return `${url.origin}${url.pathname.replace(/\/+$/, '')}`
+}
+
+const serverPath = (base, path) => `${base.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`
+
 export async function listWorkspaces({ url, token }) {
-  const data = await readJson(await fetch(new URL('/api/v1/workspaces', url), { headers: { Authorization: `Bearer ${token}` } }), 'workspaces')
+  const data = await readJson(await fetch(serverPath(url, '/api/v1/workspaces'), { headers: { Authorization: `Bearer ${token}` }, redirect: 'error' }), 'workspaces')
   return data.items ?? []
 }
 
@@ -135,6 +149,101 @@ function openBrowser(url) {
   const [command, ...args] = process.platform === 'darwin' ? ['open', url]
     : process.platform === 'win32' ? ['cmd', '/c', 'start', '', url.replace(/&/g, '^&')] : ['xdg-open', url]
   spawn(command, args, { stdio: 'ignore', detached: true }).on('error', () => {}).unref()
+}
+
+// Listens only on IPv4 loopback. The sign-in page moves the browser to this local page with a
+// short-lived session in the URL fragment; this page removes it from history before POSTing it back.
+function extensionLoopback(state, timeoutMs) {
+  let settle
+  let done = false
+  const result = new Promise((resolve, reject) => (settle = { resolve, reject }))
+  const server = createServer(async (request, response) => {
+    const url = new URL(request.url, 'http://127.0.0.1')
+    if (url.pathname !== '/callback') {
+      response.writeHead(404).end()
+      return
+    }
+    if (request.method === 'GET' && !done) {
+      response.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'",
+        'Referrer-Policy': 'no-referrer',
+        'X-Content-Type-Options': 'nosniff',
+      }).end(`<!doctype html><meta charset="utf-8"><title>Zapp sign-in</title><p>Finishing sign-in…</p><script>
+        const payload = Object.fromEntries(new URLSearchParams(location.hash.slice(1)));
+        history.replaceState(null, '', location.pathname);
+        fetch('/callback', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), cache: 'no-store' })
+          .then(response => { document.querySelector('p').textContent = response.ok ? 'Signed in to Zapp. You can close this tab.' : 'Sign-in failed. Return to the terminal for details.'; })
+          .catch(() => { document.querySelector('p').textContent = 'Sign-in failed. Return to the terminal for details.'; });
+      </script>`)
+      return
+    }
+    if (request.method !== 'POST' || done) {
+      response.writeHead(done ? 410 : 405).end()
+      return
+    }
+    let raw = ''
+    for await (const chunk of request) {
+      raw += chunk
+      if (raw.length > 4096) {
+        response.writeHead(413).end()
+        return
+      }
+    }
+    let session
+    try { session = JSON.parse(raw) } catch {
+      response.writeHead(400).end()
+      return
+    }
+    const expiresAt = typeof session.expiresAt === 'string' ? Date.parse(session.expiresAt) : NaN
+    if (session.state !== state || typeof session.token !== 'string' || !session.token || session.token.length > 512 ||
+        typeof session.userId !== 'string' || !session.userId || session.userId.length > 80 || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+      response.writeHead(400).end()
+      return
+    }
+    done = true
+    response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }).end('Signed in. Return to the terminal.')
+    settle({ token: session.token, userId: session.userId, expiresAt })
+  })
+  const timer = setTimeout(() => settle.reject(new Error('timed out waiting for sign-in from the Zapp extension')), timeoutMs)
+  const callback = new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}/callback`)))
+  const close = () => { clearTimeout(timer); server.close(); server.closeAllConnections() }
+  return { callback, result, close }
+}
+
+async function loginThroughExtension(base, { workspace, open, choose, log, timeoutMs }) {
+  const config = await readJson(await fetch(serverPath(base, '/api/v1/config'), { redirect: 'error' }), 'Zapp server config')
+  const web = serverBase(config.webOrigin)
+  const state = randomString(16)
+  const receiver = extensionLoopback(state, timeoutMs)
+  try {
+    const callback = await receiver.callback
+    const target = new URL(serverPath(web, '/login'))
+    target.searchParams.set('ref', 'extension')
+    target.searchParams.set('state', state)
+    target.searchParams.set('mcp_callback', callback)
+    log(`Opening the Zapp sign-in page used by the extension. If it does not open, visit:\n${target.href}`)
+    open(target.href)
+    const session = await receiver.result
+    const sessionResponse = await readJson(await fetch(serverPath(base, '/api/v1/session'), {
+      headers: { Authorization: `Bearer ${session.token}` }, redirect: 'error',
+    }), 'Zapp session')
+    if (sessionResponse.user?.id !== session.userId) throw new Error('The sign-in response did not match your Zapp account.')
+    const items = await listWorkspaces({ url: base, token: session.token })
+    if (!items.length) throw new Error('your account has no workspace')
+    const picked = workspace ? pickWorkspace(items, workspace)
+      : items.find((item) => item.id === sessionResponse.workspaceId) ?? (items.length === 1 ? items[0] : await choose(items))
+    const previous = await loadCredentials()
+    const credentials = {
+      ...previous, origin: base, access_token: session.token, expires_at: session.expiresAt,
+      workspace: { id: picked.id, name: picked.name },
+    }
+    await saveCredentials(credentials)
+    return credentials
+  } finally {
+    receiver.close()
+  }
 }
 
 // Listens on a free loopback port for the redirect. `code` resolves with the authorization code.
@@ -191,9 +300,16 @@ export function pickWorkspace(items, id) {
 
 // Signs in through the browser and stores the credentials. `open`, `choose` and `log` are injectable for tests.
 export async function login({ url = DEFAULT_URL, workspace, open = openBrowser, choose = promptWorkspace, log = (line) => console.error(line), timeoutMs = LOGIN_TIMEOUT_MS } = {}) {
-  const origin = new URL(url).origin
-  const meta = await discover(origin)
+  const base = serverBase(url)
+  const origin = new URL(base).origin
   const previous = await loadCredentials()
+  let meta
+  try {
+    meta = await discover(origin)
+  } catch (error) {
+    if (error.status !== 404) throw error
+    return loginThroughExtension(base, { workspace, open, choose, log, timeoutMs })
+  }
   const { verifier, challenge } = pkce()
   const state = randomString(16)
   const receiver = loopback(state, timeoutMs)
@@ -288,7 +404,7 @@ export async function resolveConfig(options = {}) {
   if (token) return { url, token, workspace }
   const credentials = await fresh()
   // Never send the stored token to a server the caller did not sign in to.
-  if (!credentials || (url && new URL(url).origin !== credentials.origin)) return { url, workspace }
+  if (!credentials || (url && serverBase(url) !== credentials.origin)) return { url, workspace }
   return { url: credentials.origin, token: credentials.access_token, workspace: workspace ?? credentials.workspace?.id }
 }
 

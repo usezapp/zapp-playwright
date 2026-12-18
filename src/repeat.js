@@ -23,7 +23,8 @@ export async function exportTest(reportId, output, options) {
   if (!/^[a-z\d_-]{1,128}$/i.test(reportId)) throw new Error('Invalid report ID.')
   const config = await resolveConfig(options)
   if (!config.url || !config.token) throw new Error('Sign in and select the report workspace before exporting a test.')
-  const url = new URL(`/api/v1/reports/${reportId}/browser-test`, httpUrl(config.url))
+  const base = httpUrl(config.url)
+  const url = new URL(`${base.pathname.replace(/\/+$/, '')}/api/v1/reports/${reportId}/browser-test`, base.origin)
   const response = await fetch(url, {
     headers: { Authorization: `Bearer ${config.token}` },
     redirect: 'error',
