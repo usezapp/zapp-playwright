@@ -106,7 +106,7 @@ async function readJson(response, what) {
   return data
 }
 
-const tokenRequest = async (endpoint, params) => readJson(await fetch(endpoint, {
+export const tokenRequest = async (endpoint, params) => readJson(await fetch(endpoint, {
   method: 'POST',
   headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
   body: new URLSearchParams(Object.entries(params).filter(([, value]) => value)), // never an empty param

@@ -65,6 +65,18 @@ server (the one `bunx @usezapp/playwright mcp` runs when the native server is no
 `login` tool: it opens the sign-in page in your browser and stores the sign-in, no terminal needed. Set `ZAPP_HEADED=1` in the
 server's environment to watch the browser window.
 
+**Sign in from the agent's MCP screen (Claude Code `/mcp` → "Needs Auth"):** run the server over HTTP once, and add it
+as an HTTP server:
+
+```sh
+bunx @usezapp/playwright mcp --http            # 127.0.0.1:7357; --port <n>, --url <zapp server> to change
+claude mcp add --transport http zapp-playwright http://127.0.0.1:7357/mcp
+```
+
+In `/mcp`, choose zapp-playwright and Authenticate: your browser opens Zapp's sign-in, and the agent receives Zapp's
+token. Nothing is stored on disk; if you restart the server, authenticate again. The server only answers requests from
+this machine, and uses the Playwright-based tools.
+
 `zapp-playwright mcp` runs the native server `native/zapp-browser` (Rust, chromiumoxide) when it is built and `ffmpeg`
 runs, else the Node server in `src/mcp.js` with Playwright's Chromium, and says why on stderr. Signals (Ctrl-C,
 SIGTERM, SIGHUP) reach the native server, which closes Chrome and ffmpeg and removes its temp folder. The native server:

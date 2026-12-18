@@ -24,6 +24,7 @@ const HELP = `zapp-playwright <command>
   workspace [id]                              List your workspaces, or switch to one
   mcp                                         Run the MCP server (stdio) so an agent can record proof sessions
                                               (native zapp-browser with your Chrome and ffmpeg when built; else Playwright's Chromium)
+  mcp --http [--port <n>] [--url <origin>]    Same server over HTTP on 127.0.0.1:7357/mcp, so the agent signs in from its MCP screen
   export-test <report-id> --output <file>      Save a test from your selected Zapp workspace
   repeat <file> [--target-origin <origin>]     Run a saved test headlessly and exit nonzero unless it passes
 
@@ -38,6 +39,8 @@ async function main([command, ...rest]) {
       workspace: { type: 'string' },
       output: { type: 'string' },
       'target-origin': { type: 'string' },
+      http: { type: 'boolean' },
+      port: { type: 'string' },
     },
   })
   switch (command) {
@@ -86,6 +89,12 @@ async function main([command, ...rest]) {
       return
     }
     case 'mcp': {
+      if (values.http) {
+        const { startHttp, DEFAULT_PORT } = await import('./http.js')
+        const server = await startHttp({ url: values.url, port: values.port ? Number(values.port) : DEFAULT_PORT })
+        for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => server.close().then(() => process.exit(0)))
+        return // the open server keeps the process alive
+      }
       const binary = nativeBinary()
       const fallback = async (why) => {
         console.error(`zapp-playwright: ${why}; using the Playwright-based MCP server, which needs Playwright's Chromium`)
