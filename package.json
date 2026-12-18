@@ -1,6 +1,6 @@
 {
   "name": "@usezapp/playwright",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Prove changes with Zapp: Playwright tests and coding agents leave a report with video, steps, assertions, console and network on one timeline.",
   "type": "module",
   "bin": {
