@@ -1,0 +1,4 @@
+pre-push:
+  commands:
+    native-unit-tests:
+      run: cargo test --bin zapp-browser --manifest-path native/zapp-browser/Cargo.toml
