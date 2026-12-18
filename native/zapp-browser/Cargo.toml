@@ -1,6 +1,6 @@
 [package]
 name = "zapp-browser"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "MCP server that drives Chrome with chromiumoxide and leaves a Zapp report as proof"
 license = "MIT"
