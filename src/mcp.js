@@ -7,7 +7,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { platform, release, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { requireConfig, resolveConfig } from './auth.js'
+import { login, requireConfig, resolveConfig } from './auth.js'
 import { cleanText, cleanUrl } from './clean.js'
 import { checkTarget, describeTarget, locatorFor } from './locator.js'
 import { upload as uploadReport, firstLines, networkSummary } from './reporter.js'
@@ -28,6 +28,11 @@ const target = {
 
 // name -> { description, schema, run(args, ctx) }. A schema is a small JSON Schema subset, checked by `validate`.
 const TOOLS = {
+  login: {
+    description: 'Sign in to Zapp from here: opens the browser on the Zapp sign-in page and stores the sign-in. Call it when another tool says you are not signed in, then tell the user to finish signing in in the browser.',
+    schema: { type: 'object', properties: { workspace: { ...string, description: 'Workspace id; default the one the account opens in.' } } },
+    run: (args, ctx) => ctx.login(args),
+  },
   start_session: {
     description: 'Start a browser and recording, and open url. Call first; one session at a time.',
     schema: {
@@ -156,10 +161,33 @@ async function launch({ viewport }) {
 }
 
 // `deps` lets tests replace the sign-in, the upload and the browser.
-export function createMcp({ getConfig = resolveConfig, upload = uploadReport, launchBrowser = launch } = {}) {
+export function createMcp({ getConfig = resolveConfig, upload = uploadReport, launchBrowser = launch, signIn = login } = {}) {
   let current = null // the one session
+  let signing = null // the sign-in waiting for the browser: the page URL, until it ends
 
   const ctx = {
+    // Starts the browser sign-in without blocking the agent: answers with the page URL while the user signs in.
+    // stdin is the MCP channel, so the workspace is never asked: --workspace, else the account's own.
+    async login({ workspace }) {
+      const stored = await getConfig().then(requireConfig).catch(() => null)
+      if (stored) return { signedIn: true, workspace: stored.workspace }
+      if (!signing) {
+        let announce
+        const opened = new Promise((resolve) => (announce = resolve))
+        // ponytail: with several workspaces and no `workspace`, the first is used; `zapp-playwright workspace <id>` switches.
+        const done = signIn({ workspace, choose: async (items) => items[0], log: (line) => announce({ url: line.match(/https?:\/\/\S+/)?.[0] }) })
+          .then((credentials) => console.error(`zapp-playwright: signed in, workspace ${credentials.workspace.name}`), (error) => {
+            console.error(`zapp-playwright: sign-in failed: ${error.message}`)
+            announce({ error })
+          })
+          .finally(() => { signing = null })
+        signing = { opened, done }
+      }
+      const { url, error } = await Promise.race([signing.opened, signing.done.then(() => ({}))])
+      if (error) throw error
+      return { waitingForSignIn: true, url, message: 'The browser opened on the Zapp sign-in page. Tell the user to sign in there; once it says signed in, continue. If it did not open, give the user the url.' }
+    },
+
     session() {
       if (!current) throw new Error('No session. Call start_session first.')
       if (current.stopped) throw new Error('The session is stopped, only finish (to retry the upload) or cancel work.')

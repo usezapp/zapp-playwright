@@ -15,7 +15,7 @@ const call = async (mcp, name, args = {}) => {
 test('tools/list names every tool with a schema', async () => {
   const response = await createMcp().handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
   assert.deepEqual(response.result.tools.map((tool) => tool.name), [
-    'start_session', 'navigate', 'click', 'fill', 'press', 'select', 'snapshot', 'screenshot', 'expect', 'note', 'finish', 'cancel',
+    'login', 'start_session', 'navigate', 'click', 'fill', 'press', 'select', 'snapshot', 'screenshot', 'expect', 'note', 'finish', 'cancel',
   ])
   assert.ok(response.result.tools.every((tool) => tool.description && tool.inputSchema.type === 'object'))
 })
@@ -48,6 +48,33 @@ test('start_session says to sign in when there is no sign-in, without opening a 
   const result = await call(mcp, 'start_session', { url: 'http://x.test', title: 't' })
   assert.ok(result.error)
   assert.match(result.value, /Run `bunx @usezapp\/playwright login` first/)
+})
+
+test('login tool answers with the sign-in URL while the user signs in, never asks on stdin, and is a no-op once signed in', async () => {
+  let finish
+  let chose
+  const signIn = ({ workspace, choose, log }) => {
+    log('Opening the browser to sign in to Zapp. If it does not open, visit:\nhttps://zapp.test/app/oauth/authorize?x=1')
+    return new Promise((resolve) => (finish = async () => { chose = await choose([{ id: 'w1', name: 'A' }, { id: 'w2', name: 'B' }]); resolve({ workspace: { name: chose.name } }) }))
+  }
+  let stored = {}
+  const mcp = createMcp({ getConfig: async () => stored, signIn })
+  const first = await call(mcp, 'login')
+  assert.equal(first.value.waitingForSignIn, true)
+  assert.equal(first.value.url, 'https://zapp.test/app/oauth/authorize?x=1')
+  assert.equal((await call(mcp, 'login')).value.url, first.value.url, 'a second call joins the pending sign-in')
+  await finish()
+  assert.equal(chose.id, 'w1')
+  stored = config
+  assert.deepEqual((await call(mcp, 'login')).value, { signedIn: true, workspace: 'w1' })
+})
+
+test('login tool reports a failed sign-in', async () => {
+  const signIn = () => Promise.reject(new Error('Zapp server config: HTTP 500'))
+  const mcp = createMcp({ getConfig: async () => ({}), signIn })
+  const result = await call(mcp, 'login')
+  assert.ok(result.error)
+  assert.equal(result.value, 'Zapp server config: HTTP 500')
 })
 
 async function freePort() {

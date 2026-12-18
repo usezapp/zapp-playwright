@@ -60,7 +60,9 @@ command = "bunx"
 args = ["@usezapp/playwright", "mcp"]
 ```
 
-If you are not signed in, the tools answer: "Run `bunx @usezapp/playwright login` first". Set `ZAPP_HEADED=1` in the
+If you are not signed in, the tools answer: "Run `bunx @usezapp/playwright login` first". With the Playwright-based
+server (the one `bunx @usezapp/playwright mcp` runs when the native server is not built) the agent can also call the
+`login` tool: it opens the sign-in page in your browser and stores the sign-in, no terminal needed. Set `ZAPP_HEADED=1` in the
 server's environment to watch the browser window.
 
 `zapp-playwright mcp` runs the native server `native/zapp-browser` (Rust, chromiumoxide) when it is built and `ffmpeg`

@@ -409,7 +409,7 @@ export async function resolveConfig(options = {}) {
 
 export function requireConfig(config) {
   if (!config.url || !config.token || !config.workspace) {
-    throw new Error(`Not signed in to Zapp. ${LOGIN_HINT} (or set ZAPP_URL, ZAPP_TOKEN and ZAPP_WORKSPACE).`)
+    throw new Error(`Not signed in to Zapp. ${LOGIN_HINT} (or set ZAPP_URL, ZAPP_TOKEN and ZAPP_WORKSPACE). In an agent, call the zapp-playwright \`login\` tool.`)
   }
   return config
 }
