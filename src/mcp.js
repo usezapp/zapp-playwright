@@ -294,7 +294,7 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, la
       if (method === 'initialize') {
         result = {
           protocolVersion: params?.protocolVersion ?? PROTOCOL_VERSION, capabilities: { tools: {} },
-          serverInfo: { name: 'zapp-browser', version },
+          serverInfo: { name: 'zapp-playwright', version }
         }
       } else if (method === 'ping') result = {}
       else if (method === 'tools/list') {

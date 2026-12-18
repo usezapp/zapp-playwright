@@ -18,7 +18,7 @@ import { createInterface } from 'node:readline/promises'
 
 export const DEFAULT_URL = 'https://usezapp.app/app'
 export const SCOPE = 'capture mcp'
-export const LOGIN_HINT = 'Run `npx @zapp/playwright login` first'
+export const LOGIN_HINT = 'Run `npx @usezapp/playwright login` first'
 
 const REFRESH_MARGIN_MS = 60_000
 const LOGIN_TIMEOUT_MS = 5 * 60_000

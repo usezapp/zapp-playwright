@@ -128,7 +128,7 @@ impl Mcp {
         let result: Result<Value, RpcError> = match method {
             "initialize" => Ok(json!({
                 "protocolVersion": params["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION), "capabilities": { "tools": {} },
-                "serverInfo": { "name": "zapp-browser", "version": env!("CARGO_PKG_VERSION") },
+                "serverInfo": { "name": "zapp-playwright", "version": env!("CARGO_PKG_VERSION") },
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tools().into_iter().map(|(name, description, schema)| json!({ "name": name, "description": description, "inputSchema": schema })).collect::<Vec<_>>() })),
@@ -494,7 +494,7 @@ mod tests {
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
         assert_eq!(names, ["start_session", "navigate", "click", "fill", "press", "select", "snapshot", "screenshot", "expect", "note", "finish", "cancel"]);
         let init = mcp.handle(json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } })).await.unwrap();
-        assert_eq!((init["result"]["protocolVersion"].as_str(), init["result"]["serverInfo"]["name"].as_str()), (Some("2025-06-18"), Some("zapp-browser")));
+        assert_eq!((init["result"]["protocolVersion"].as_str(), init["result"]["serverInfo"]["name"].as_str()), (Some("2025-06-18"), Some("zapp-playwright")));
         assert!(mcp.handle(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).await.is_none());
         assert_eq!(mcp.handle(json!({ "jsonrpc": "2.0", "id": 2, "method": "nope" })).await.unwrap()["error"]["code"], -32601);
         assert_eq!(mcp.handle(json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "nope" } })).await.unwrap()["error"]["code"], -32602);
@@ -519,6 +519,6 @@ mod tests {
         let mut mcp = Mcp::default();
         let response = mcp.handle(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "start_session", "arguments": { "url": "http://x.test", "title": "t" } } })).await.unwrap();
         assert_eq!(response["result"]["isError"], true);
-        assert!(response["result"]["content"][0]["text"].as_str().unwrap().contains("Run `npx @zapp/playwright login` first"));
+        assert!(response["result"]["content"][0]["text"].as_str().unwrap().contains("Run `npx @usezapp/playwright login` first"));
     }
 }

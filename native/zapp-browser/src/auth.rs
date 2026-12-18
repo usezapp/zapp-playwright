@@ -11,7 +11,7 @@ use std::{
 use serde_json::{Value, json};
 use url::Url;
 
-pub const LOGIN_HINT: &str = "Run `npx @zapp/playwright login` first";
+pub const LOGIN_HINT: &str = "Run `npx @usezapp/playwright login` first";
 const REFRESH_MARGIN_MS: i64 = 60_000;
 const STALE_LOCK: Duration = Duration::from_secs(30);
 const LOCK_WAIT: Duration = Duration::from_secs(15);
@@ -245,7 +245,7 @@ pub mod tests {
         assert_eq!(resolve_config(from_env).await.unwrap(), Config { url: Some("https://other.test".into()), token: Some("zk_env".into()), workspace: Some("w2".into()) });
         let other_origin = |key: &str| (key == "ZAPP_URL").then(|| "https://other.test".to_owned());
         assert_eq!(resolve_config(other_origin).await.unwrap().token, None, "the stored token never goes to another server");
-        assert!(Config::default().require().unwrap_err().contains("Run `npx @zapp/playwright login` first"));
+        assert!(Config::default().require().unwrap_err().contains("Run `npx @usezapp/playwright login` first"));
         let _ = fs::remove_dir_all(dir);
     }
 

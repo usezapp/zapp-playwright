@@ -30,7 +30,7 @@ Use this path when the tools `start_session`, `click`, `expect`, `finish` and th
 The tools drive the user's own Chrome and need `ffmpeg` on the PATH. If `start_session` says ffmpeg is missing, tell
 the user the install command it prints; do not install it yourself. `target` with `{ selector }` is CSS only.
 
-If a tool says you are not signed in, tell the user to run `npx @zapp/playwright login`; do not look for tokens.
+If a tool says you are not signed in, tell the user to run `npx @usezapp/playwright login`; do not look for tokens.
 On a mistake you cannot recover from, `cancel()` and start again. Stop after 3 failed sessions and report the
 failure with its link.
 
@@ -44,11 +44,11 @@ per test.
 - **Write selectors from the source code you changed.** Prefer `getByTestId`. If the element has no
   `data-testid`, add one in the component, then use it. Next, use `getByRole` with the exact label from the source.
 - **Assert the outcome the change is for.** Name steps with `test.step('…')` in plain words.
-- Import `test` and `expect` from `@zapp/playwright`, not from `@playwright/test`.
+- Import `test` and `expect` from `@usezapp/playwright`, not from `@playwright/test`.
 
 1. Write or update one spec for the flow you changed, using `test.step` for each part of the flow.
 2. Run only that spec: `bunx playwright test path/to/flow.spec.ts`. The user must have run
-   `npx @zapp/playwright login`, or `ZAPP_URL`, `ZAPP_TOKEN` and `ZAPP_WORKSPACE` must be set.
+   `npx @usezapp/playwright login`, or `ZAPP_URL`, `ZAPP_TOKEN` and `ZAPP_WORKSPACE` must be set.
 3. Read the output line: `PASS <test> <link>` or `FAIL <test> <link>` with the first error lines.
 4. On `FAIL`, fix the code or the selector **from the source and the error text only**. Stop after 3 failed
    runs and report the failure with its link, rather than weakening the assertions.

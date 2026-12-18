@@ -53,7 +53,7 @@ async function main([command, ...rest]) {
     case 'whoami': {
       const credentials = await fresh()
       if (!credentials) {
-        console.log(process.env.ZAPP_TOKEN ? `Using ZAPP_TOKEN for ${process.env.ZAPP_URL}, workspace ${process.env.ZAPP_WORKSPACE}.` : 'Not signed in. Run `npx @zapp/playwright login`.')
+        console.log(process.env.ZAPP_TOKEN ? `Using ZAPP_TOKEN for ${process.env.ZAPP_URL}, workspace ${process.env.ZAPP_WORKSPACE}.` : 'Not signed in. Run `npx @usezapp/playwright login`.')
         return
       }
       console.log(`Origin:    ${credentials.origin}`)

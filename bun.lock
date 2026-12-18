@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "@zapp/playwright",
+      "name": "@usezapp/playwright",
       "devDependencies": {
         "@playwright/test": "1.65.2",
       },

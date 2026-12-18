@@ -1,4 +1,4 @@
-# @zapp/playwright
+# @usezapp/playwright
 
 Prove changes with Zapp. A Playwright test, or a coding agent driving a real browser, leaves a Zapp report: video,
 steps, assertions (pass or fail), console and network on one timeline, and a link a reviewer can open.
@@ -18,7 +18,7 @@ browsers: it uses an installed Chrome, Chromium or Edge, and `ffmpeg` on the PAT
 ### 1. Sign in
 
 ```sh
-npx @zapp/playwright login
+npx @usezapp/playwright login
 ```
 
 Your browser opens the same Zapp sign-in page used by the browser extension. Sign in as usual; the CLI receives the
@@ -28,11 +28,11 @@ sessions must be signed in again after expiry. The installed Zapp extension must
 handoff; older versions can still sign in to the extension but cannot complete CLI login.
 
 ```sh
-npx @zapp/playwright login --url https://zapp.example.com   # another Zapp server (default https://usezapp.app/app)
-npx @zapp/playwright login --workspace <id>                 # skip the workspace question
-npx @zapp/playwright whoami                                 # server, email if known, workspace
-npx @zapp/playwright workspace                              # list workspaces; `workspace <id>` switches
-npx @zapp/playwright logout
+npx @usezapp/playwright login --url https://zapp.example.com   # another Zapp server (default https://usezapp.app/app)
+npx @usezapp/playwright login --workspace <id>                 # skip the workspace question
+npx @usezapp/playwright whoami                                 # server, email if known, workspace
+npx @usezapp/playwright workspace                              # list workspaces; `workspace <id>` switches
+npx @usezapp/playwright logout
 ```
 
 ### 2a. Agents: add the MCP server
@@ -40,7 +40,7 @@ npx @zapp/playwright logout
 Claude Code:
 
 ```sh
-claude mcp add zapp-browser -- npx @zapp/playwright mcp
+claude mcp add zapp-playwright -- npx @usezapp/playwright mcp
 ```
 
 Cursor (`.cursor/mcp.json`) or VS Code (`.vscode/mcp.json`, with `"servers"` instead of `"mcpServers"`):
@@ -48,7 +48,7 @@ Cursor (`.cursor/mcp.json`) or VS Code (`.vscode/mcp.json`, with `"servers"` ins
 ```json
 {
   "mcpServers": {
-    "zapp-browser": { "command": "npx", "args": ["@zapp/playwright", "mcp"] }
+    "zapp-playwright": { "command": "npx", "args": ["@usezapp/playwright", "mcp"] }
   }
 }
 ```
@@ -56,12 +56,12 @@ Cursor (`.cursor/mcp.json`) or VS Code (`.vscode/mcp.json`, with `"servers"` ins
 Codex (`~/.codex/config.toml`):
 
 ```toml
-[mcp_servers.zapp-browser]
+[mcp_servers.zapp-playwright]
 command = "npx"
-args = ["@zapp/playwright", "mcp"]
+args = ["@usezapp/playwright", "mcp"]
 ```
 
-If you are not signed in, the tools answer: "Run `npx @zapp/playwright login` first". Set `ZAPP_HEADED=1` in the
+If you are not signed in, the tools answer: "Run `npx @usezapp/playwright login` first". Set `ZAPP_HEADED=1` in the
 server's environment to watch the browser window.
 
 `zapp-playwright mcp` runs the native server `native/zapp-browser` (Rust, chromiumoxide) when it is built and `ffmpeg`
@@ -121,21 +121,21 @@ original target origin.
 ### 2b. Tests: the reporter
 
 ```sh
-bun add -d @zapp/playwright
+bun add -d @usezapp/playwright
 ```
 
 `playwright.config.ts`:
 
 ```ts
 export default defineConfig({
-  reporter: [['@zapp/playwright/reporter']],
+  reporter: [['@usezapp/playwright/reporter']],
 })
 ```
 
-In specs, import `test` and `expect` from `@zapp/playwright`:
+In specs, import `test` and `expect` from `@usezapp/playwright`:
 
 ```ts
-import { test, expect } from '@zapp/playwright'
+import { test, expect } from '@usezapp/playwright'
 ```
 
 Locally, the reporter uses your `login`. In CI, use a personal access token with the `capture` scope (create it

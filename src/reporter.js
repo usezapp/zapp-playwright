@@ -145,7 +145,7 @@ export default class ZappReporter {
       const missing = Object.entries({ ZAPP_URL: 'url', ZAPP_TOKEN: 'token', ZAPP_WORKSPACE: 'workspace' })
         .filter(([, key]) => !config[key]).map(([name]) => name)
       if (!missing.length) return config
-      console.log(`zapp: not uploading, run \`npx @zapp/playwright login\` or set ${missing.join(', ')}`)
+      console.log(`zapp: not uploading, run \`npx @usezapp/playwright login\` or set ${missing.join(', ')}`)
     } catch (error) {
       console.log(`zapp: not uploading, ${error.message}`)
     }
@@ -161,7 +161,7 @@ export default class ZappReporter {
     const error = result.error ? `\n      ${firstLines(result.error.message, 2).replace(/\n/g, '\n      ')}` : ''
     const video = result.attachments.find((item) => item.name === 'zapp-video')
     const eventsFile = result.attachments.find((item) => item.name === 'zapp-events')
-    if (!video?.path || !eventsFile?.body) return `${head}  (no recording: use test from @zapp/playwright)${error}`
+    if (!video?.path || !eventsFile?.body) return `${head}  (no recording: use test from @usezapp/playwright)${error}`
     const recording = JSON.parse(eventsFile.body.toString())
     const summary = `\n      ${networkSummary(recording.events)}`
     const config = await (this.ready ??= this.setup())

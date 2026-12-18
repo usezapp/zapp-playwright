@@ -1,7 +1,7 @@
 import type { Readable, Writable } from 'node:stream'
 
 export interface McpOptions {
-  /** Where the upload config comes from. Default: `resolveConfig` from `@zapp/playwright/auth`. */
+  /** Where the upload config comes from. Default: `resolveConfig` from `@usezapp/playwright/auth`. */
   getConfig?: () => Promise<{ url?: string; token?: string; workspace?: string }>
   /** Uploads a finished recording and returns the share URL. Default: the Zapp upload. */
   upload?: (config: { url: string; token: string; workspace: string }, report: Record<string, unknown>) => Promise<string>
