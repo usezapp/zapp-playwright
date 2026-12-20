@@ -154,10 +154,12 @@ const rpcError =(code, message) => Object.assign(new Error(message), { code })
 const text = (value) => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] })
 
 async function launch({ viewport }) {
-  const { chromium, expect } = await import('@playwright/test')
+  // playwright-core, not @playwright/test: that package pulls in a `playwright` binary, and `bunx @usezapp/playwright`
+  // would run it instead of ours.
+  const { chromium } = await import('playwright-core')
   const browser = await chromium.launch({ headless: !process.env.ZAPP_HEADED })
   const page = await (await browser.newContext({ viewport })).newPage()
-  return { browser, page, expect }
+  return { browser, page }
 }
 
 // `deps` lets tests replace the sign-in, the upload and the browser.
@@ -250,10 +252,10 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, la
       const started = Date.now()
       const options = { timeout: EXPECT_TIMEOUT_MS }
       let message
-      try {
-        if (url !== undefined) await session.expect(session.page).toHaveURL(new RegExp(url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), options)
-        else if (visible !== undefined) await (visible ? session.expect(locatorFor(session.page, where)).toBeVisible(options) : session.expect(locatorFor(session.page, where)).toBeHidden(options))
-        else await session.expect(locatorFor(session.page, where)).toContainText(wanted, options)
+      try { // the waits of playwright-core, which retry until the timeout like the `expect` of @playwright/test
+        if (url !== undefined) await session.page.waitForURL((current) => current.href.includes(url), options)
+        else if (visible !== undefined) await locatorFor(session.page, where).waitFor({ state: visible ? 'visible' : 'hidden', ...options })
+        else await locatorFor(session.page, where).filter({ hasText: new RegExp(wanted.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')) }).waitFor({ state: 'attached', ...options })
       } catch (error) {
         message = firstLines(error.message, 3)
       }

@@ -15,8 +15,14 @@
   },
   "files": ["src", "skills", "README.md"],
   "engines": { "node": ">=20" },
+  "dependencies": {
+    "playwright-core": ">=1.59.0"
+  },
   "peerDependencies": {
     "@playwright/test": ">=1.59.0"
+  },
+  "peerDependenciesMeta": {
+    "@playwright/test": { "optional": true }
   },
   "devDependencies": {
     "@playwright/test": "1.65.2"

@@ -13,6 +13,10 @@ Requires Node 20+. The reporter needs `@playwright/test` 1.59 or newer (the Scre
 (`bunx playwright install chromium`). The agent path (the native `zapp-browser` server, below) needs no Playwright
 browsers: it uses an installed Chrome, Chromium or Edge, and `ffmpeg` on the PATH to encode the video.
 
+`bunx @usezapp/playwright <command>` works without `@playwright/test`: the package depends on `playwright-core` only
+(so no second `playwright` binary gets in the way of `bunx`). The Playwright-based MCP server needs its Chromium once:
+`bunx playwright-core install chromium`.
+
 ## Quick start
 
 ### 1. Sign in
