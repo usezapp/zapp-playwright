@@ -14,8 +14,10 @@ Requires Node 20+. The reporter needs `@playwright/test` 1.59 or newer (the Scre
 browsers: it uses an installed Chrome, Chromium or Edge, and `ffmpeg` on the PATH to encode the video.
 
 `bunx @usezapp/playwright <command>` works without `@playwright/test`: the package depends on `playwright-core` only
-(so no second `playwright` binary gets in the way of `bunx`). The Playwright-based MCP server needs its Chromium once:
-`bunx playwright-core install chromium`.
+(so no second `playwright` binary gets in the way of `bunx`). The Playwright-based MCP server drives the Chrome or Edge
+that is installed (like the native server), so no browser is downloaded; for the video it needs Playwright's small
+ffmpeg once: `bunx playwright-core install ffmpeg`. Only without Chrome and Edge does it fall back to Playwright's own
+Chromium (`bunx playwright-core install chromium`).
 
 ## Quick start
 
@@ -64,9 +66,8 @@ command = "bunx"
 args = ["@usezapp/playwright", "mcp"]
 ```
 
-If you are not signed in, the tools answer: "Run `bunx @usezapp/playwright login` first". With the Playwright-based
-server (the one `bunx @usezapp/playwright mcp` runs when the native server is not built) the agent can also call the
-`login` tool: it opens the sign-in page in your browser and stores the sign-in, no terminal needed. Set `ZAPP_HEADED=1` in the
+If you are not signed in, the tools answer: "Run `bunx @usezapp/playwright login` first". The agent can also call the
+`login` tool (native and Playwright-based server alike): it opens the sign-in page in your browser and stores the sign-in, no terminal needed. Set `ZAPP_HEADED=1` in the
 server's environment to watch the browser window.
 
 **Sign in from the agent's MCP screen (Claude Code `/mcp` → "Needs Auth"):** run the server over HTTP once, and add it
@@ -82,7 +83,7 @@ token. Nothing is stored on disk; if you restart the server, authenticate again.
 this machine, and uses the Playwright-based tools.
 
 `zapp-playwright mcp` runs the native server `native/zapp-browser` (Rust, chromiumoxide) when it is built and `ffmpeg`
-runs, else the Node server in `src/mcp.js` with Playwright's Chromium, and says why on stderr. Signals (Ctrl-C,
+runs, else the Node server in `src/mcp.js` with Playwright on your Chrome or Edge, and says why on stderr. Signals (Ctrl-C,
 SIGTERM, SIGHUP) reach the native server, which closes Chrome and ffmpeg and removes its temp folder. The native server:
 
 - Drives your installed Chrome, Chromium or Edge (set `CHROME` to pick one). If there is none, it downloads a

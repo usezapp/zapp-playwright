@@ -26,6 +26,10 @@ fn tools() -> Vec<(&'static str, &'static str, Value)> {
     let string = json!({ "type": "string" });
     let target = target_schema();
     vec![
+        ("login", "Sign in to Zapp from here: opens the browser on the Zapp sign-in page and stores the sign-in. Call it when another tool says you are not signed in, then tell the user to finish signing in in the browser.", json!({
+            "type": "object",
+            "properties": { "workspace": { "type": "string", "description": "Workspace id; default the one the account opens in." } },
+        })),
         ("start_session", "Start a browser and recording, and open url. Call first; one session at a time.", json!({
             "type": "object", "required": ["url", "title"],
             "properties": {
@@ -105,6 +109,7 @@ pub struct Mcp {
     action_failed: bool,
     upload: upload::Upload,
     published: Option<(String, String)>,
+    pending_login: Option<(String, tokio::task::JoinHandle<()>)>,
 }
 
 struct RpcError(i64, String);
@@ -192,6 +197,7 @@ impl Mcp {
     async fn run(&mut self, name: &str, args: &Value) -> Result<Out, String> {
         let string = |key: &str| args[key].as_str().unwrap_or_default().to_owned();
         match name {
+            "login" => self.login(args["workspace"].as_str()).await.map(Out::Json),
             "start_session" => self.start(args).await.map(Out::Json),
             "navigate" => {
                 let url = string("url");
@@ -250,6 +256,50 @@ impl Mcp {
             })),
             _ => Err(format!("Unknown tool {name}")),
         }
+    }
+
+    async fn login(&mut self, workspace: Option<&str>) -> Result<Value, String> {
+        use std::{process::Stdio, time::Duration};
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        if let Ok((_, _, workspace)) = auth::resolve_config(env).await?.require() {
+            return Ok(json!({ "signedIn": true, "workspace": workspace }));
+        }
+        let waiting = |url: &str| json!({
+            "waitingForSignIn": true, "url": url,
+            "message": "The browser opened on the Zapp sign-in page. Tell the user to sign in there; once it says signed in, continue. If it did not open, give the user the url.",
+        });
+        if let Some((url, task)) = &self.pending_login
+            && !task.is_finished()
+        {
+            return Ok(waiting(url));
+        }
+        let cli = env("ZAPP_CLI").ok_or("Sign in with `npx @usezapp/playwright login` in a terminal: this server was not started by the zapp-playwright CLI.")?;
+        let mut command = tokio::process::Command::new(env("ZAPP_NODE").unwrap_or_else(|| "node".to_owned()));
+        command.arg(cli).arg("login");
+        if let Some(workspace) = workspace {
+            command.args(["--workspace", workspace]);
+        }
+        let mut child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(err)?;
+        let mut lines = BufReader::new(child.stderr.take().ok_or("no stderr")?).lines();
+        let url = tokio::time::timeout(Duration::from_secs(20), async {
+            let mut last = String::new();
+            while let Some(line) = lines.next_line().await.map_err(err)? {
+                if let Some(url) = line.split_whitespace().find(|word| word.starts_with("http://") || word.starts_with("https://")) {
+                    return Ok(url.to_owned());
+                }
+                last = line;
+            }
+            Err(format!("The sign-in did not start: {last}"))
+        })
+        .await
+        .map_err(|_| "The sign-in did not start in time.".to_owned())??;
+        let task = tokio::spawn(async move {
+            while let Ok(Some(_)) = lines.next_line().await {}
+            let _ = child.wait().await;
+        });
+        let answer = waiting(&url);
+        self.pending_login = Some((url, task));
+        Ok(answer)
     }
 
     async fn start(&mut self, args: &Value) -> Result<Value, String> {
@@ -492,7 +542,7 @@ mod tests {
         let mut mcp = Mcp::default();
         let list = mcp.handle(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await.unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
-        assert_eq!(names, ["start_session", "navigate", "click", "fill", "press", "select", "snapshot", "screenshot", "expect", "note", "finish", "cancel"]);
+        assert_eq!(names, ["login", "start_session", "navigate", "click", "fill", "press", "select", "snapshot", "screenshot", "expect", "note", "finish", "cancel"]);
         let init = mcp.handle(json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } })).await.unwrap();
         assert_eq!((init["result"]["protocolVersion"].as_str(), init["result"]["serverInfo"]["name"].as_str()), (Some("2025-06-18"), Some("zapp-playwright")));
         assert!(mcp.handle(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).await.is_none());

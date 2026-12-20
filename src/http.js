@@ -1,11 +1,3 @@
-// The MCP server over HTTP on 127.0.0.1, so an agent can sign in from its own MCP screen (Claude Code: /mcp, "Needs Auth").
-//
-// Toward the agent this is an OAuth 2.1 authorization server (metadata, dynamic client registration, authorize,
-// token; PKCE S256, public clients) that only forwards: /authorize sends the browser to Zapp's own sign-in, /callback
-// trades Zapp's code for Zapp's tokens, /token hands those tokens to the agent. The access token is the Zapp token, so
-// every /mcp call carries it and the upload uses it; nothing is stored on disk. State is in memory: after a restart the
-// agent registers and signs in again.
-
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import { DEFAULT_URL, authorizeUrl, discover, listWorkspaces, pkce, randomString, serverBase, tokenRequest } from './auth.js'
@@ -24,12 +16,12 @@ const isLoopbackUri = (value) => {
 export async function startHttp({ port = DEFAULT_PORT, url = DEFAULT_URL, workspace = process.env.ZAPP_WORKSPACE, log = console.error } = {}) {
   const base = serverBase(url)
   const upstream = await discover(new URL(base).origin)
-  const clients = new Map() // client_id -> redirect_uris the agent registered
-  const pending = new Map() // Zapp state -> the agent's authorize request, and our PKCE verifier toward Zapp
-  const codes = new Map() // our code -> the Zapp tokens it is worth
-  const verified = new Map() // access token -> { workspace, until }
-  let zappClient // our own client at Zapp, registered on first use
-  let latest // what the one running session uploads with: the last verified { url, token, workspace }
+  const clients = new Map()
+  const pending = new Map()
+  const codes = new Map()
+  const verified = new Map()
+  let zappClient
+  let latest
   const mcp = createMcp({ getConfig: async () => latest ?? {} })
   let origin
 
@@ -138,7 +130,7 @@ export async function startHttp({ port = DEFAULT_PORT, url = DEFAULT_URL, worksp
         }
         expire(codes)
         const entry = codes.get(params.get('code'))
-        codes.delete(params.get('code')) // one use
+        codes.delete(params.get('code'))
         const challenge = createHash('sha256').update(params.get('code_verifier') ?? '').digest('base64url')
         if (params.get('grant_type') !== 'authorization_code' || !entry || entry.clientId !== params.get('client_id') || entry.redirect !== params.get('redirect_uri') || entry.challenge !== challenge) {
           return oauthError(response, 'invalid_grant', 'The code is invalid, used or expired.')
@@ -176,7 +168,6 @@ export async function startHttp({ port = DEFAULT_PORT, url = DEFAULT_URL, worksp
 
   const server = createServer(async (request, response) => {
     try {
-      // Only this machine may talk to it: no other Host (DNS rebinding) and no browser page from another origin.
       const host = request.headers.host ?? ''
       if (!['127.0.0.1', 'localhost'].some((name) => host === `${name}:${server.address().port}`) || (request.headers.origin && !isLoopbackUri(request.headers.origin))) {
         return text(response, 403, 'Forbidden')

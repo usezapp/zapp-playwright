@@ -102,7 +102,10 @@ const TOOLS = {
   },
   finish: {
     description: 'Stop recording, upload to Zapp and return the report link. Give the verdict and a short summary.',
-    schema: { type: 'object', required: ['verdict', 'summary'], properties: { verdict: { type: 'string', enum: ['pass', 'fail'] }, summary: string } },
+    schema: {
+      type: 'object', required: ['verdict', 'summary'],
+      properties: { verdict: { type: 'string', enum: ['pass', 'fail'] }, summary: string, saveTest: { type: 'boolean', description: 'Save the session as a test case for Repeat test in Zapp Desktop.' } },
+    },
     run: (args, ctx) => ctx.finish(args),
   },
   cancel: {
@@ -154,10 +157,16 @@ const rpcError =(code, message) => Object.assign(new Error(message), { code })
 const text = (value) => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] })
 
 async function launch({ viewport }) {
-  // playwright-core, not @playwright/test: that package pulls in a `playwright` binary, and `bunx @usezapp/playwright`
-  // would run it instead of ours.
   const { chromium } = await import('playwright-core')
-  const browser = await chromium.launch({ headless: !process.env.ZAPP_HEADED })
+  let browser
+  for (const channel of ['chrome', 'msedge', undefined]) {
+    try {
+      browser = await chromium.launch({ channel, headless: !process.env.ZAPP_HEADED })
+      break
+    } catch (error) {
+      if (!channel) throw new Error(`No Chrome or Edge found and Playwright's Chromium is not installed (run \`bunx playwright-core install chromium\`): ${firstLines(error.message, 1)}`)
+    }
+  }
   const page = await (await browser.newContext({ viewport })).newPage()
   return { browser, page }
 }
@@ -165,18 +174,15 @@ async function launch({ viewport }) {
 // `deps` lets tests replace the sign-in, the upload and the browser.
 export function createMcp({ getConfig = resolveConfig, upload = uploadReport, launchBrowser = launch, signIn = login } = {}) {
   let current = null // the one session
-  let signing = null // the sign-in waiting for the browser: the page URL, until it ends
+  let signing = null
 
   const ctx = {
-    // Starts the browser sign-in without blocking the agent: answers with the page URL while the user signs in.
-    // stdin is the MCP channel, so the workspace is never asked: --workspace, else the account's own.
     async login({ workspace }) {
       const stored = await getConfig().then(requireConfig).catch(() => null)
       if (stored) return { signedIn: true, workspace: stored.workspace }
       if (!signing) {
         let announce
         const opened = new Promise((resolve) => (announce = resolve))
-        // ponytail: with several workspaces and no `workspace`, the first is used; `zapp-playwright workspace <id>` switches.
         const done = signIn({ workspace, choose: async (items) => items[0], log: (line) => announce({ url: line.match(/https?:\/\/\S+/)?.[0] }) })
           .then((credentials) => console.error(`zapp-playwright: signed in, workspace ${credentials.workspace.name}`), (error) => {
             console.error(`zapp-playwright: sign-in failed: ${error.message}`)
@@ -252,7 +258,7 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, la
       const started = Date.now()
       const options = { timeout: EXPECT_TIMEOUT_MS }
       let message
-      try { // the waits of playwright-core, which retry until the timeout like the `expect` of @playwright/test
+      try {
         if (url !== undefined) await session.page.waitForURL((current) => current.href.includes(url), options)
         else if (visible !== undefined) await locatorFor(session.page, where).waitFor({ state: visible ? 'visible' : 'hidden', ...options })
         else await locatorFor(session.page, where).filter({ hasText: new RegExp(wanted.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')) }).waitFor({ state: 'attached', ...options })
@@ -266,7 +272,7 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, la
       return message ? { pass: false, message } : { pass: true }
     },
 
-    async finish({ verdict, summary }) {
+    async finish({ verdict, summary, saveTest }) {
       const session = current
       if (!session) throw new Error('No session. Call start_session first.')
       const config = requireConfig(await getConfig())
@@ -291,7 +297,10 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, la
       })
       await rm(session.dir, { recursive: true, force: true })
       current = null
-      return { url: link, verdict, assertions: session.asserts, summary: networkSummary(events) }
+      return {
+        url: link, verdict, assertions: session.asserts, summary: networkSummary(events),
+        ...(saveTest ? { testSaved: false, testNote: 'Only the native zapp-browser server can save a test.' } : {}),
+      }
     },
 
     async cancel() {

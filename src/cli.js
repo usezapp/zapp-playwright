@@ -23,7 +23,7 @@ const HELP = `zapp-playwright <command>
   whoami                                      Show who and where you are signed in
   workspace [id]                              List your workspaces, or switch to one
   mcp                                         Run the MCP server (stdio) so an agent can record proof sessions
-                                              (native zapp-browser with your Chrome and ffmpeg when built; else Playwright's Chromium)
+                                              (native zapp-browser with your Chrome and ffmpeg when built; else Playwright with your Chrome or Edge)
   mcp --http [--port <n>] [--url <origin>]    Same server over HTTP on 127.0.0.1:7357/mcp, so the agent signs in from its MCP screen
   export-test <report-id> --output <file>      Save a test from your selected Zapp workspace
   repeat <file> [--target-origin <origin>]     Run a saved test headlessly and exit nonzero unless it passes
@@ -45,7 +45,7 @@ async function main([command, ...rest]) {
   })
   switch (command) {
     case 'login': {
-      const credentials = await login({ url: values.url, workspace: values.workspace })
+      const credentials = await login({ url: values.url, workspace: values.workspace, ...(process.stdin.isTTY ? {} : { choose: async (items) => items[0] }) })
       console.log(`Signed in to ${credentials.origin}, workspace ${credentials.workspace.name} (${credentials.workspace.id}).`)
       return
     }
@@ -93,18 +93,18 @@ async function main([command, ...rest]) {
         const { startHttp, DEFAULT_PORT } = await import('./http.js')
         const server = await startHttp({ url: values.url, port: values.port ? Number(values.port) : DEFAULT_PORT })
         for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => server.close().then(() => process.exit(0)))
-        return // the open server keeps the process alive
+        return
       }
       const binary = nativeBinary()
       const fallback = async (why) => {
-        console.error(`zapp-playwright: ${why}; using the Playwright-based MCP server, which needs Playwright's Chromium`)
+        console.error(`zapp-playwright: ${why}; using the Playwright-based MCP server, which drives your Chrome or Edge and needs Playwright's ffmpeg (bunx playwright-core install ffmpeg)`)
         const { serve } = await import('./mcp.js')
         return serve()
       }
       if (!binary) return fallback('native zapp-browser not found (build it with `bun run build:native`, or set ZAPP_BROWSER_BIN)')
       // The native server records through ffmpeg: without it, the Node server is the one that can work.
       if (spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status !== 0) return fallback('ffmpeg is not on the PATH, which native zapp-browser needs')
-      const child = spawn(binary, [], { stdio: 'inherit' })
+      const child = spawn(binary, [], { stdio: 'inherit', env: { ...process.env, ZAPP_CLI: fileURLToPath(import.meta.url), ZAPP_NODE: process.execPath } })
       // A signal to this process reaches the child, so it can close Chrome and ffmpeg before it exits.
       for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal))
       return new Promise((resolve) => {

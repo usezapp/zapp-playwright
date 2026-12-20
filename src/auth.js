@@ -304,8 +304,7 @@ export async function login({ url = DEFAULT_URL, workspace, open = openBrowser, 
   const previous = await loadCredentials()
   let meta
   try {
-    meta = await discover(new URL(base).origin) // discovery lives at the host root; the API lives under `base`
-  } catch (error) {
+    meta = await discover(new URL(base).origin)  } catch (error) {
     if (error.status !== 404) throw error
     return loginThroughWeb(base, { workspace, open, choose, log, timeoutMs })
   }
