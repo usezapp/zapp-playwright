@@ -28,7 +28,7 @@ use chromiumoxide::{
         js_protocol::runtime::{EventConsoleApiCalled, EventExceptionThrown},
     },
     detection::DetectionOptions,
-    handler::viewport::Viewport,
+    handler::{HandlerConfig, viewport::Viewport},
     keys::USKEYBOARD_LAYOUT,
     page::ScreenshotParams,
 };
@@ -371,7 +371,7 @@ async fn capture(page: &Page, rec: &Recorder) -> Result<Vec<JoinHandle<()>>, Str
 
 /// The user's Chrome, Chromium or Edge (chromiumoxide looks at `CHROME`, the PATH and the usual install places per
 /// OS), else a Chromium downloaded once into `~/.cache/zapp/chromium`.
-async fn find_chrome() -> Result<PathBuf, String> {
+async fn find_chrome(download: bool) -> Result<PathBuf, String> {
     if let Ok(path) = chromiumoxide::detection::default_executable(DetectionOptions { msedge: true, unstable: false }) {
         return Ok(path);
     }
@@ -384,6 +384,9 @@ async fn find_chrome() -> Result<PathBuf, String> {
         if let Some(path) = installed(&dir) {
             return Ok(path);
         }
+    }
+    if !download {
+        return Err(NO_BROWSER.to_owned());
     }
     // Download into a folder of our own, then rename it into place: a half-finished download never looks installed, and
     // two sessions downloading at once do not write into the same folder.
@@ -412,6 +415,22 @@ async fn find_chrome() -> Result<PathBuf, String> {
 }
 
 const CHROMIUM_MARKER: &str = ".zapp-executable";
+
+pub const NO_BROWSER: &str = "No Chrome, Chromium or Edge was found. Ask the user which of these to do, and do not choose for them: (1) download Chromium once into ~/.cache/zapp (about 150 MB): call start_session again with downloadChromium true; (2) use a browser that is already running with remote debugging, for example Moli at http://127.0.0.1:9333: call start_session again with cdpEndpoint set to its address.";
+
+#[derive(Default)]
+pub struct BrowserChoice {
+    pub download: bool,
+    pub cdp: Option<String>,
+}
+
+async fn release(browser: &mut Browser, page: &Page, attached: bool) {
+    if attached {
+        let _ = page.clone().close().await;
+    } else {
+        close_browser(browser).await;
+    }
+}
 
 pub async fn ffmpeg_present() -> Result<(), String> {
     match tokio::process::Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().await {
@@ -443,6 +462,7 @@ pub struct Session {
     pub filled: HashSet<String>,
     pub stopped: Option<Recording>,
     browser: Browser,
+    attached: bool,
     tasks: Vec<JoinHandle<()>>,
     ffmpeg: Child,
     ffmpeg_in: Arc<tokio::sync::Mutex<Option<tokio::process::ChildStdin>>>,
@@ -451,19 +471,28 @@ pub struct Session {
 
 impl Session {
     /// Launches Chrome and starts recording a blank page.
-    pub async fn start(title: String, viewport: (u32, u32), dir: PathBuf) -> Result<Session, String> {
+    pub async fn start(title: String, viewport: (u32, u32), dir: PathBuf, choice: BrowserChoice) -> Result<Session, String> {
         ffmpeg_present().await?;
-        let executable = find_chrome().await?;
         let (width, height) = viewport;
-        let mut config = BrowserConfig::builder()
-            .chrome_executable(executable)
-            .user_data_dir(dir.join("profile"))
-            .window_size(width, height)
-            .viewport(Viewport { width, height, device_scale_factor: Some(1.0), emulating_mobile: false, is_landscape: width >= height, has_touch: false });
-        if std::env::var_os("ZAPP_HEADED").is_some_and(|value| !value.is_empty()) {
-            config = config.with_head();
-        }
-        let (mut browser, mut handler) = Browser::launch(config.build()?).await.map_err(|e| format!("could not start the browser: {e}"))?;
+        let size = || Viewport { width, height, device_scale_factor: Some(1.0), emulating_mobile: false, is_landscape: width >= height, has_touch: false };
+        let (mut browser, mut handler, attached) = match &choice.cdp {
+            Some(endpoint) => {
+                let config = HandlerConfig { viewport: Some(size()), ..HandlerConfig::default() };
+                let (browser, handler) = Browser::connect_with_config(endpoint.clone(), config)
+                    .await
+                    .map_err(|e| format!("could not connect to the browser at {endpoint}: {e}"))?;
+                (browser, handler, true)
+            }
+            None => {
+                let executable = find_chrome(choice.download).await?;
+                let mut config = BrowserConfig::builder().chrome_executable(executable).user_data_dir(dir.join("profile")).window_size(width, height).viewport(size());
+                if std::env::var_os("ZAPP_HEADED").is_some_and(|value| !value.is_empty()) {
+                    config = config.with_head();
+                }
+                let (browser, handler) = Browser::launch(config.build()?).await.map_err(|e| format!("could not start the browser: {e}"))?;
+                (browser, handler, false)
+            }
+        };
         let mut tasks = vec![tokio::spawn(async move { while handler.next().await.is_some() {} })];
         let page = browser.new_page("about:blank").await.map_err(err)?;
 
@@ -490,7 +519,7 @@ impl Session {
         tokio::time::sleep(Duration::from_millis(300)).await;
         if let Ok(Some(status)) = ffmpeg.try_wait() {
             let why = std::fs::read_to_string(&log_path).unwrap_or_default();
-            close_browser(&mut browser).await;
+            release(&mut browser, &page, attached).await;
             return Err(format!("ffmpeg stopped right after starting ({status}): {}", why.trim()));
         }
         let ffmpeg_in = Arc::new(tokio::sync::Mutex::new(ffmpeg.stdin.take()));
@@ -516,7 +545,7 @@ impl Session {
 
         Ok(Session {
             title, viewport, dir, video_path, page, rec, asserts: (0, 0), filled: HashSet::new(), stopped: None,
-            browser, tasks, ffmpeg, ffmpeg_in, last_frame,
+            browser, attached, tasks, ffmpeg, ffmpeg_in, last_frame,
         })
     }
 
@@ -561,7 +590,7 @@ impl Session {
                 Err("ffmpeg did not finish".to_owned())
             }
         };
-        close_browser(&mut self.browser).await;
+        release(&mut self.browser, &self.page, self.attached).await;
         for task in self.tasks.drain(..) {
             task.abort();
         }
@@ -577,7 +606,7 @@ impl Session {
 
     /// Throws everything away.
     pub async fn cancel(mut self) {
-        close_browser(&mut self.browser).await;
+        release(&mut self.browser, &self.page, self.attached).await;
         for task in self.tasks.drain(..) {
             task.abort();
         }

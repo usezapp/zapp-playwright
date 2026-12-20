@@ -85,6 +85,31 @@ async function freePort() {
   return port
 }
 
+test('cdpEndpoint only accepts a URL on this machine', async () => {
+  const mcp = createMcp({ getConfig: async () => config, launchBrowser: () => assert.fail('no browser') })
+  for (const endpoint of ['http://evil.test:9333', 'ftp://127.0.0.1:9333', 'nonsense']) {
+    const result = await call(mcp, 'start_session', { url: 'http://x.test', title: 't', cdpEndpoint: endpoint })
+    assert.ok(result.error, endpoint)
+    assert.match(result.value, /cdpEndpoint must be|not a valid URL/)
+  }
+})
+
+test('a session on a browser that is already running leaves that browser open', async (context) => {
+  const { chromium } = await import('playwright-core')
+  const port = await freePort()
+  const running = await chromium.launch({ channel: 'chrome', args: [`--remote-debugging-port=${port}`] })
+  context.after(() => running.close())
+  const endpoint = `http://127.0.0.1:${port}`
+  const uploads = []
+  const mcp = createMcp({ getConfig: async () => config, upload: async (cfg, report) => { uploads.push(report); return 'https://zapp.test/s/cdp' } })
+  context.after(() => mcp.close())
+
+  assert.equal((await call(mcp, 'start_session', { url: 'about:blank', title: 'Attached', cdpEndpoint: endpoint })).value.started, true)
+  assert.equal((await call(mcp, 'finish', { verdict: 'pass', summary: 'ok' })).value.url, 'https://zapp.test/s/cdp')
+  assert.equal(uploads.length, 1)
+  assert.equal((await fetch(`${endpoint}/json/version`)).ok, true, 'the browser is still running')
+})
+
 test('a session against the example app records steps and uploads once, without the typed value', async (context) => {
   const port = await freePort()
   const app = spawn(process.execPath, ['example/server.js'], { env: { ...process.env, PORT: String(port) }, stdio: 'ignore' })

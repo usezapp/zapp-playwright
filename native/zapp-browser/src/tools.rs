@@ -12,6 +12,15 @@ use crate::{
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
 
+fn check_cdp_endpoint(value: &str) -> Result<(), String> {
+    let url = url::Url::parse(value).map_err(|_| format!("{value} is not a valid URL"))?;
+    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") || !loopback {
+        return Err("cdpEndpoint must be an http or ws URL on this machine (127.0.0.1 or localhost).".to_owned());
+    }
+    Ok(())
+}
+
 fn target_schema() -> Value {
     let string = json!({ "type": "string" });
     json!({
@@ -36,6 +45,8 @@ fn tools() -> Vec<(&'static str, &'static str, Value)> {
                 "url": { "type": "string", "description": "The page to open." },
                 "title": { "type": "string", "description": "What is being proven; becomes the report title." },
                 "viewport": { "type": "object", "properties": { "width": { "type": "number" }, "height": { "type": "number" } }, "description": "Default 1280x720." },
+                "downloadChromium": { "type": "boolean", "description": "Only after the user agreed: download Chromium once when no Chrome, Chromium or Edge is installed." },
+                "cdpEndpoint": { "type": "string", "description": "Use a browser that is already running with remote debugging (for example Moli at http://127.0.0.1:9333) instead of launching one." },
             },
         })),
         ("navigate", "Go to a URL.", json!({ "type": "object", "required": ["url"], "properties": { "url": string } })),
@@ -311,8 +322,13 @@ impl Mcp {
         let (server, _, workspace) = auth::resolve_config(env).await?.require()?;
         let size = |key: &str, default: u32| args["viewport"][key].as_f64().map_or(default, |value| value.clamp(100.0, 4000.0) as u32);
         let viewport = (size("width", 1280), size("height", 720));
+        let cdp = args["cdpEndpoint"].as_str().map(str::to_owned);
+        if let Some(endpoint) = &cdp {
+            check_cdp_endpoint(endpoint)?;
+        }
+        let choice = session::BrowserChoice { download: args["downloadChromium"].as_bool() == Some(true), cdp };
         let dir = session::temp_dir()?;
-        match Session::start(args["title"].as_str().unwrap_or_default().to_owned(), viewport, dir.clone()).await {
+        match Session::start(args["title"].as_str().unwrap_or_default().to_owned(), viewport, dir.clone(), choice).await {
             Ok(session) => self.session = Some(session),
             Err(error) => {
                 let _ = std::fs::remove_dir_all(&dir);

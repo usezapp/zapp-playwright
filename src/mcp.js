@@ -2,7 +2,9 @@
 // a Zapp report as proof. One session at a time. Written by hand: the protocol part is small, and it keeps the
 // package free of runtime dependencies.
 
+import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { platform, release, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -40,6 +42,8 @@ const TOOLS = {
       properties: {
         url: { ...string, description: 'The page to open.' }, title: { ...string, description: 'What is being proven; becomes the report title.' },
         viewport: { type: 'object', properties: { width: { type: 'number' }, height: { type: 'number' } }, description: 'Default 1280x720.' },
+        downloadChromium: { type: 'boolean', description: 'Only after the user agreed: download Chromium once when no Chrome, Chromium or Edge is installed.' },
+        cdpEndpoint: { ...string, description: 'Use a browser that is already running with remote debugging (for example Moli at http://127.0.0.1:9333) instead of launching one.' },
       },
     },
     run: (args, ctx) => ctx.start(args),
@@ -153,22 +157,50 @@ export function redactFilled(events, values) {
   })
 }
 
+export function checkCdpEndpoint(value) {
+  let url
+  try { url = new URL(value) } catch { throw new Error(`${value} is not a valid URL`) }
+  if (!['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol) || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) {
+    throw new Error('cdpEndpoint must be an http or ws URL on this machine (127.0.0.1 or localhost).')
+  }
+}
+
 const rpcError =(code, message) => Object.assign(new Error(message), { code })
 const text = (value) => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] })
 
-async function launch({ viewport }) {
+const NO_BROWSER = 'No Chrome, Chromium or Edge was found. Ask the user which of these to do, and do not choose for them: (1) download Chromium once with Playwright (about 150 MB): call start_session again with downloadChromium true; (2) use a browser that is already running with remote debugging, for example Moli at http://127.0.0.1:9333: call start_session again with cdpEndpoint set to its address.'
+
+function installChromium() {
+  const cli = createRequire(import.meta.url).resolve('playwright-core/cli')
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cli, 'install', 'chromium'], { stdio: ['ignore', 'ignore', 'inherit'] })
+    child.on('error', reject)
+    child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`playwright-core install chromium exited with ${code}`))))
+  })
+}
+
+async function launch({ viewport, downloadChromium, cdpEndpoint }) {
   const { chromium } = await import('playwright-core')
-  let browser
-  for (const channel of ['chrome', 'msedge', undefined]) {
-    try {
-      browser = await chromium.launch({ channel, headless: !process.env.ZAPP_HEADED })
-      break
-    } catch (error) {
-      if (!channel) throw new Error(`No Chrome or Edge found and Playwright's Chromium is not installed (run \`bunx playwright-core install chromium\`): ${firstLines(error.message, 1)}`)
-    }
+  if (cdpEndpoint) {
+    const browser = await chromium.connectOverCDP(cdpEndpoint)
+    const page = await (browser.contexts()[0] ?? await browser.newContext()).newPage()
+    await page.setViewportSize(viewport)
+    return { browser, page, attached: true }
+  }
+  const attempt = (channel) => chromium.launch({ channel, headless: !process.env.ZAPP_HEADED })
+  let browser = await attempt('chrome').catch(() => attempt('msedge')).catch(() => attempt(undefined)).catch(() => null)
+  if (!browser) {
+    if (!downloadChromium) throw new Error(NO_BROWSER)
+    await installChromium()
+    browser = await attempt(undefined)
   }
   const page = await (await browser.newContext({ viewport })).newPage()
   return { browser, page }
+}
+
+async function closeBrowser({ browser, page, attached }) {
+  if (attached) await page.close().catch(() => {})
+  await browser.close().catch(() => {})
 }
 
 // `deps` lets tests replace the sign-in, the upload and the browser.
@@ -202,20 +234,21 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, la
       return current
     },
 
-    async start({ url, title, viewport = { width: 1280, height: 720 } }) {
+    async start({ url, title, viewport = { width: 1280, height: 720 }, downloadChromium, cdpEndpoint }) {
       if (current) throw new Error('A session is already running. Call finish or cancel first.')
       checkUrl(url)
+      if (cdpEndpoint) checkCdpEndpoint(cdpEndpoint)
       requireConfig(await getConfig()) // fail before opening a browser
       const dir = await mkdtemp(join(tmpdir(), 'zapp-session-'))
       let launched
       try {
-        launched = await launchBrowser({ viewport })
+        launched = await launchBrowser({ viewport, downloadChromium, cdpEndpoint })
         launched.page.setDefaultTimeout(ACTION_TIMEOUT_MS)
         const { recordPage } = await import('./record.js')
         const rec = await recordPage(launched.page, 'chromium', join(dir, 'zapp.webm'))
         current = { ...launched, rec, dir, title, videoPath: join(dir, 'zapp.webm'), viewport, asserts: { passed: 0, failed: 0 }, filled: new Set() }
       } catch (error) {
-        await launched?.browser.close().catch(() => {})
+        if (launched) await closeBrowser(launched)
         await rm(dir, { recursive: true, force: true })
         throw error
       }
@@ -279,7 +312,7 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, la
       if (!session.stopped) {
         ctx.mark(`Verdict ${verdict.toUpperCase()}: ${summary}`, verdict === 'fail')
         session.recording = await session.rec.stop()
-        await session.browser.close().catch(() => {})
+        await closeBrowser(session)
         session.stopped = true
       }
       const { recording } = session
@@ -305,7 +338,7 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, la
 
     async cancel() {
       if (!current) return { cancelled: false }
-      await current.browser.close().catch(() => {})
+      await closeBrowser(current)
       await rm(current.dir, { recursive: true, force: true })
       current = null
       return { cancelled: true }

@@ -16,8 +16,13 @@ browsers: it uses an installed Chrome, Chromium or Edge, and `ffmpeg` on the PAT
 `bunx @usezapp/playwright <command>` works without `@playwright/test`: the package depends on `playwright-core` only
 (so no second `playwright` binary gets in the way of `bunx`). The Playwright-based MCP server drives the Chrome or Edge
 that is installed (like the native server), so no browser is downloaded; for the video it needs Playwright's small
-ffmpeg once: `bunx playwright-core install ffmpeg`. Only without Chrome and Edge does it fall back to Playwright's own
-Chromium (`bunx playwright-core install chromium`).
+ffmpeg once: `bunx playwright-core install ffmpeg`.
+
+Without Chrome, Chromium or Edge, `start_session` downloads nothing on its own. It answers that the agent must ask you,
+and you choose: download Chromium once (the agent then calls `start_session` with `downloadChromium: true`), or use a
+browser that is already running with remote debugging, for example Moli at `http://127.0.0.1:9333` (`cdpEndpoint`). Both
+servers behave the same. `cdpEndpoint` also works when Chrome is installed; it must point to this machine, and the
+session only opens and closes its own tab, never the browser.
 
 ## Quick start
 
