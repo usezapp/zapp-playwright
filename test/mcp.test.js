@@ -200,5 +200,5 @@ test('the stdio server answers one JSON message per line', async () => {
   const byId = (id) => lines.find((line) => line.id === id)
   assert.equal(byId(1).result.serverInfo.name, 'zapp-playwright')
   assert.equal(byId(null).error.code, -32700)
-  assert.equal(byId(2).result.tools.length, 12)
+  assert.equal(byId(2).result.tools.length, 13)
 })

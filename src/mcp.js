@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { platform, release, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { login, requireConfig, resolveConfig } from './auth.js'
 import { cleanText, cleanUrl } from './clean.js'
@@ -170,12 +170,12 @@ const text = (value) => ({ content: [{ type: 'text', text: typeof value === 'str
 
 const NO_BROWSER = 'No Chrome, Chromium or Edge was found. Ask the user which of these to do, and do not choose for them: (1) download Chromium once with Playwright (about 150 MB): call start_session again with downloadChromium true; (2) use a browser that is already running with remote debugging, for example Moli at http://127.0.0.1:9333: call start_session again with cdpEndpoint set to its address.'
 
-function installChromium() {
-  const cli = createRequire(import.meta.url).resolve('playwright-core/cli')
+function installBrowser(name) {
+  const cli = join(dirname(createRequire(import.meta.url).resolve('playwright-core/package.json')), 'cli.js')
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [cli, 'install', 'chromium'], { stdio: ['ignore', 'ignore', 'inherit'] })
+    const child = spawn(process.execPath, [cli, 'install', name], { stdio: ['ignore', 'ignore', 'inherit'] })
     child.on('error', reject)
-    child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`playwright-core install chromium exited with ${code}`))))
+    child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`playwright-core install ${name} exited with ${code}`))))
   })
 }
 
@@ -191,7 +191,7 @@ async function launch({ viewport, downloadChromium, cdpEndpoint }) {
   let browser = await attempt('chrome').catch(() => attempt('msedge')).catch(() => attempt(undefined)).catch(() => null)
   if (!browser) {
     if (!downloadChromium) throw new Error(NO_BROWSER)
-    await installChromium()
+    await installBrowser('chromium')
     browser = await attempt(undefined)
   }
   const page = await (await browser.newContext({ viewport })).newPage()
@@ -245,7 +245,13 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, la
         launched = await launchBrowser({ viewport, downloadChromium, cdpEndpoint })
         launched.page.setDefaultTimeout(ACTION_TIMEOUT_MS)
         const { recordPage } = await import('./record.js')
-        const rec = await recordPage(launched.page, 'chromium', join(dir, 'zapp.webm'))
+        const videoFile = join(dir, 'zapp.webm')
+        const rec = await recordPage(launched.page, 'chromium', videoFile).catch(async (error) => {
+          if (!/ffmpeg/i.test(error.message)) throw error
+          await launched.page.screencast.stop().catch(() => {})
+          await installBrowser('ffmpeg')
+          return recordPage(launched.page, 'chromium', videoFile)
+        })
         current = { ...launched, rec, dir, title, videoPath: join(dir, 'zapp.webm'), viewport, asserts: { passed: 0, failed: 0 }, filled: new Set() }
       } catch (error) {
         if (launched) await closeBrowser(launched)
