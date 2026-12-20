@@ -506,7 +506,7 @@ impl Session {
         let log = std::fs::File::create(&log_path).map_err(err)?;
         let mut ffmpeg = tokio::process::Command::new("ffmpeg")
             .args(["-loglevel", "error", "-y", "-f", "image2pipe", "-use_wallclock_as_timestamps", "1", "-c:v", "mjpeg", "-i", "-"])
-            .args(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "vp8", "-b:v", "1500k", "-qmin", "0", "-qmax", "50", "-crf", "8"])
+            .args(["-vf", &format!("scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,pad=ceil(iw/2)*2:ceil(ih/2)*2"), "-c:v", "vp8", "-b:v", "1500k", "-qmin", "0", "-qmax", "50", "-crf", "8"])
             .args(["-deadline", "realtime", "-speed", "8"])
             .arg(&video_path)
             .stdin(Stdio::piped())
