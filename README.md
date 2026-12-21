@@ -133,10 +133,18 @@ Linux x64 and arm64, Windows x64), published as optional npm packages per platfo
 | `get_console_logs` | `{ url, level?, search?, limit? }` | Console messages with level and time |
 | `get_network_requests` | `{ url, failedOnly?, search?, limit? }` | Requests with id, time, method, status, url |
 | `get_network_request` | `{ url, requestId }` | One request with headers and bodies (bodies trimmed to 4000 characters) |
+| `get_user_steps` | `{ url }` | What the user did, as readable steps with times (needs a sign-in) |
+| `get_report_chapters` | `{ url }` | The timeline split at each navigation and error (needs a sign-in) |
+| `list_screens` | `{ url }` | The screen snapshots: time, reason, page url and title (needs a sign-in) |
+| `get_screen_at` | `{ url, atMs }` | What was on screen at a time, as a text outline (needs a sign-in) |
+| `add_comment` | `{ url, body, offsetMs? }` | Comments on the report; the sign-in must allow writing |
 
-The `get_*` tools read a report from its share link (`https://<host>/app/s/<id>`, with `#share=<token>` for a
-link-only report) and need no browser and no session. They read public and link-shared reports only; a private report
-answers that it needs a sign-in.
+These tools read a report from its share link (`https://<host>/app/s/<id>`, with `#share=<token>` for a link-only
+report) and need no browser and no recording session. Without a sign-in they read public and link-shared reports. When
+you are signed in to the link's own server (`login`), they go through Zapp's `/mcp` endpoint instead, so private
+reports you can open work too, and the tools marked "needs a sign-in" are available. The sign-in is never sent to
+another server than the one it belongs to. `add_comment` needs a token with the `mcp:write` scope (`ZAPP_TOKEN`); the
+interactive `login` asks for read access only.
 
 `target` is exactly one of `{ role, name? }`, `{ testId }`, `{ label }`, `{ text }`, `{ selector }`. One session
 runs at a time. `start_session` and `navigate` accept only `http(s)` URLs (and `about:blank`). `url` in `expect` matches when the page URL contains the string.

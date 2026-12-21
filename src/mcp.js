@@ -12,7 +12,7 @@ import { createInterface } from 'node:readline'
 import { login, requireConfig, resolveConfig } from './auth.js'
 import { cleanText, cleanUrl } from './clean.js'
 import { checkTarget, describeTarget, locatorFor } from './locator.js'
-import { getActions, getConsoleLogs, getNetworkRequest, getNetworkRequests, getReport } from './report-read.js'
+import { openReport } from './report-read.js'
 import { upload as uploadReport, firstLines, networkSummary } from './reporter.js'
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
@@ -118,14 +118,14 @@ const TOOLS = {
     run: (_args, ctx) => ctx.cancel(),
   },
   get_report: {
-    description: 'Read a Zapp report from its share link, without opening a browser: title, description, environment and what went wrong (console errors, failed requests, failed step, last action). Start here, then use get_console_logs, get_network_requests, get_network_request and get_actions. Only public or link-shared reports; a link with #share=<token> works too.',
+    description: 'Read a Zapp report from its share link, without opening a browser: title, description, environment and what went wrong (console errors, failed requests, failed step, last action); signed in, also its comments and linked resources. Start here, then use get_console_logs, get_network_requests, get_network_request, get_actions, get_user_steps, get_report_chapters, list_screens and get_screen_at. Public and link-shared reports work without a sign-in (a link with #share=<token> too); a private report needs the login tool first.',
     schema: { type: 'object', required: ['url'], properties: { url: { ...string, description: 'The report link, e.g. https://zapp.example/app/s/<id>.' } } },
-    run: ({ url }) => getReport(url),
+    run: async ({ url }, ctx) => (await ctx.reader(url)).report(),
   },
   get_actions: {
     description: 'The steps and user actions of a report, in order, with the time on the recording and which failed.',
     schema: { type: 'object', required: ['url'], properties: { url: string, limit: { type: 'number', description: 'Default 100.' } } },
-    run: ({ url, limit }) => getActions(url, { limit }),
+    run: async ({ url, ...options }, ctx) => (await ctx.reader(url)).actions(options),
   },
   get_console_logs: {
     description: 'The console messages of a report with their level and time on the recording.',
@@ -133,7 +133,7 @@ const TOOLS = {
       type: 'object', required: ['url'],
       properties: { url: string, level: { type: 'string', description: 'Only this level, e.g. error or warn.' }, search: { ...string, description: 'At least 2 characters.' }, limit: { type: 'number', description: 'Default 100.' } },
     },
-    run: ({ url, ...options }) => getConsoleLogs(url, options),
+    run: async ({ url, ...options }, ctx) => (await ctx.reader(url)).consoleLogs(options),
   },
   get_network_requests: {
     description: 'The network requests of a report: id, time, method, status, url. failedOnly keeps the ones that failed or answered 4xx or 5xx. search looks inside urls and in recorded request and response bodies. Use an id with get_network_request for headers and bodies.',
@@ -141,12 +141,37 @@ const TOOLS = {
       type: 'object', required: ['url'],
       properties: { url: string, failedOnly: { type: 'boolean' }, search: { ...string, description: 'At least 2 characters.' }, limit: { type: 'number', description: 'Default 100.' } },
     },
-    run: ({ url, ...options }) => getNetworkRequests(url, options),
+    run: async ({ url, ...options }, ctx) => (await ctx.reader(url)).network(options),
   },
   get_network_request: {
     description: 'One network request of a report with its request and response headers and bodies (bodies are trimmed to 4000 characters).',
     schema: { type: 'object', required: ['url', 'requestId'], properties: { url: string, requestId: { ...string, description: 'The id from get_network_requests.' } } },
-    run: ({ url, requestId }) => getNetworkRequest(url, { requestId }),
+    run: async ({ url, requestId }, ctx) => (await ctx.reader(url)).request({ requestId }),
+  },
+  get_user_steps: {
+    description: 'What the user did in a report as readable steps with times, for example Clicked "Pay now" button, Went to /checkout. Typed values are never recorded. Needs a sign-in.',
+    schema: { type: 'object', required: ['url'], properties: { url: string } },
+    run: async ({ url }, ctx) => (await ctx.reader(url)).steps(),
+  },
+  get_report_chapters: {
+    description: 'A report split into chapters at each navigation and each error, with start and end times in milliseconds. Needs a sign-in.',
+    schema: { type: 'object', required: ['url'], properties: { url: string } },
+    run: async ({ url }, ctx) => (await ctx.reader(url)).chapters(),
+  },
+  list_screens: {
+    description: 'The screen snapshots taken while a report was recorded (what was on screen, as text): time, why it was taken, page url and title. Read one with get_screen_at. Needs a sign-in.',
+    schema: { type: 'object', required: ['url'], properties: { url: string } },
+    run: async ({ url }, ctx) => (await ctx.reader(url)).screens(),
+  },
+  get_screen_at: {
+    description: 'What was on screen at a time of a report (atMs, milliseconds on its timeline): the latest snapshot at or before it, with the page url, viewport, scroll position and a text outline of the page. Needs a sign-in.',
+    schema: { type: 'object', required: ['url', 'atMs'], properties: { url: string, atMs: { type: 'number' } } },
+    run: async ({ url, atMs }, ctx) => (await ctx.reader(url)).screenAt({ atMs }),
+  },
+  add_comment: {
+    description: 'Comment on a report, optionally pinned to a time (offsetMs, milliseconds on its timeline). Workspace members only, and the sign-in must allow writing; with a read-only sign-in Zapp answers that a token with write access is needed.',
+    schema: { type: 'object', required: ['url', 'body'], properties: { url: string, body: string, offsetMs: { type: 'number' } } },
+    run: async ({ url, ...input }, ctx) => (await ctx.reader(url)).comment(input),
   },
 }
 
@@ -258,6 +283,10 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, la
       const { url, error } = await Promise.race([signing.opened, signing.done.then(() => ({}))])
       if (error) throw error
       return { waitingForSignIn: true, url, message: 'The browser opened on the Zapp sign-in page. Tell the user to sign in there; once it says signed in, continue. If it did not open, give the user the url.' }
+    },
+
+    async reader(url) {
+      return openReport(url, await getConfig().catch(() => null))
     },
 
     session() {

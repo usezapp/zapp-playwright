@@ -1,13 +1,21 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { isFailedRequest, parseReportLink } from '../src/report-read.js'
+import { isFailedRequest, openReport, parseReportLink } from '../src/report-read.js'
 
-test('a report link gives the API base, the id and the share token', () => {
+test('a report link gives the origin, the id and the share token', () => {
   assert.deepEqual(parseReportLink('https://7rfq6.usezapp.app/app/s/4BVXW3FJA5CB21ANC347Z9MQ45'), {
-    base: 'https://7rfq6.usezapp.app/api/v1', id: '4BVXW3FJA5CB21ANC347Z9MQ45', shareToken: undefined,
+    origin: 'https://7rfq6.usezapp.app', id: '4BVXW3FJA5CB21ANC347Z9MQ45', shareToken: undefined,
   })
   assert.equal(parseReportLink('https://zapp.test/s/ABC123/#share=tok').shareToken, 'tok')
-  assert.equal(parseReportLink('http://localhost:3000/app/s/ABC').base, 'http://localhost:3000/api/v1')
+  assert.equal(parseReportLink('http://localhost:3000/app/s/ABC').origin, 'http://localhost:3000')
+})
+
+test('the sign-in is only used on the server it belongs to', () => {
+  const signedIn = { url: 'https://zapp.test/app', token: 'zk_secret' }
+  assert.equal(openReport('https://zapp.test/app/s/ABC', signedIn).signedIn, true)
+  assert.equal(openReport('https://elsewhere.test/app/s/ABC', signedIn).signedIn, false)
+  assert.equal(openReport('https://zapp.test/app/s/ABC', {}).signedIn, false)
+  assert.equal(openReport('https://zapp.test/app/s/ABC', null).signedIn, false)
 })
 
 test('only report links on https (or localhost) are read', () => {
