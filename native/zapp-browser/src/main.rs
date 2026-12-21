@@ -6,6 +6,7 @@ mod auth;
 mod clean;
 #[cfg(test)]
 mod fake;
+mod guide;
 mod locator;
 mod repeat;
 mod report;

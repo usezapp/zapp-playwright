@@ -116,7 +116,7 @@ Linux x64 and arm64, Windows x64), published as optional npm packages per platfo
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
-| `start_session` | `{ url, title, viewport?: { width, height } }` | Opens Chromium, starts recording, opens `url` |
+| `start_session` | `{ url, title, viewport?: { width, height }, mode?: "video" \| "guide" }` | Opens Chromium, starts recording (or, with `mode: "guide"`, a step-by-step guide), opens `url` |
 | `navigate` | `{ url }` | `{ url }` |
 | `click` | `{ target }` | `{ clicked }` |
 | `fill` | `{ target, value }` | `{ filled }`. The value is not recorded as an event; it can still show in the video and in request bodies, and matching request-body fields are redacted |
@@ -125,8 +125,8 @@ Linux x64 and arm64, Windows x64), published as optional npm packages per platfo
 | `snapshot` | `{}` | `{ url, title, tree, testIds }`: a trimmed accessibility tree and the `data-testid` elements |
 | `screenshot` | `{}` | A PNG image |
 | `expect` | `{ target, visible }`, `{ target, text }` or `{ url }` | `{ pass, message? }`, recorded as an assertion |
-| `note` | `{ text }` | Why the next step: recorded as a step |
-| `finish` | `{ verdict: "pass" \| "fail", summary }` | `{ url, verdict, assertions, summary }`: stops, uploads, returns the link |
+| `note` | `{ text, title? }` | Why the next step: recorded as a step. In a guide, the description (and title) of the next step |
+| `finish` | `{ verdict: "pass" \| "fail", summary }` | `{ url, verdict, assertions, summary }`: stops, uploads, returns the link. A guide needs only `summary` and returns `{ url, notesUrl, steps }` |
 | `cancel` | `{}` | Throws the session away |
 | `get_report` | `{ url }` | Title, description, environment and what went wrong (console errors, failed requests, failed step, last action) |
 | `get_actions` | `{ url, limit? }` | The steps and user actions, with their time on the recording and which failed |
@@ -158,6 +158,16 @@ and assertions to the report. Check `testCase.status` in the response. If a temp
 `save_failed`, repeat the same `finish` call while the session is open. Open the report in Zapp Desktop and
 choose **Repeat test** to run the case locally. Desktop prompts for values used by `fill` and uses the
 original target origin.
+
+### Guides: a Tango-style walkthrough
+
+`start_session({ url, title, mode: "guide" })` records a guide instead of a video. Every `navigate`, `click`, `fill`,
+`press` and `select` becomes a step: a screenshot (a click, fill or select is captured before the action, with the
+target circled), an automatic title such as `Click "Save"`, and the description from the `note` before it. A `note`
+with no action after it is a text-only step. `finish({ summary })` uploads the screenshots as a Zapp screenshot report
+and returns `url` (the report) and `notesUrl` (the notes, with up to 100 steps), which people can reorder, blur,
+annotate, crop, export and share. A guide needs no `ffmpeg`. Typed text can show in later screenshots, so type only
+test values. The `skills/zapp-guide` skill tells an agent how to use this.
 
 ### 2b. Tests: the reporter
 

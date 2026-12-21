@@ -229,6 +229,58 @@ fn a_session_against_the_example_app_records_steps_and_uploads_once() {
     assert!(!std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix)), "the session folder was left behind");
 }
 
+#[test]
+fn a_guide_session_turns_each_action_into_a_step_and_creates_the_notes() {
+    let chrome = chromiumoxide::detection::default_executable(Default::default());
+    if chrome.is_err() || !available("node", "--version") {
+        eprintln!("skipped: needs Chrome and node");
+        return;
+    }
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let port = free_port();
+    let app = Command::new("node").arg(repo.join("example/server.js")).env("PORT", port.to_string()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let _app = Kill(app);
+    wait_for(&format!("127.0.0.1:{port}"));
+    let base = format!("http://127.0.0.1:{port}");
+    let zapp = fake::Fake::start(|request| match request.path.as_str() {
+        "/api/v1/captures/upload-sessions" => fake::ok(r#"{"bugReportId":"g1"}"#),
+        p if p.ends_with("/finalize") => fake::ok(r#"{"shareUrl":"https://zapp.test/app/s/g1"}"#),
+        _ => (204, String::new()),
+    });
+    let mut client = spawn_client(&zapp.origin);
+
+    let (error, started) = client.call("start_session", json!({ "url": base, "title": "Load the orders", "mode": "guide" }));
+    assert!(!error, "{started}");
+    assert_eq!((started["started"].as_bool(), started["step"].as_i64()), (Some(true), Some(1)));
+    client.call("note", json!({ "text": "This fetches the list.", "title": "Load the orders" }));
+    assert_eq!(client.call("click", json!({ "target": { "role": "button", "name": "Load orders" } })).1["step"], 2);
+    assert_eq!(client.call("expect", json!({ "target": { "testId": "orders" }, "text": "#1002 Grinder" })).1["pass"], true);
+    client.call("note", json!({ "text": "Every order is listed now." }));
+    assert!(client.call("note", json!({ "text": "  " })).1.as_str().unwrap().contains("needs some text"));
+
+    let (error, done) = client.call("finish", json!({ "summary": "How to load the orders" }));
+    assert!(!error, "{done}");
+    assert_eq!(done, json!({ "url": "https://zapp.test/app/s/g1", "notesUrl": "https://zapp.test/app/n/g1", "steps": 3 }));
+
+    let seen = zapp.seen();
+    let calls: Vec<String> = seen.iter().map(|call| format!("{} {}", call.method, call.path)).collect();
+    assert_eq!(calls, [
+        "POST /api/v1/captures/upload-sessions", "PUT /api/v1/captures/g1/upload/capture", "PUT /api/v1/captures/g1/upload/screenshot-0",
+        "PUT /api/v1/captures/g1/upload/debugger", "POST /api/v1/captures/g1/finalize", "PUT /api/v1/reports/g1/note",
+    ]);
+    let draft: Value = serde_json::from_str(&seen[0].body).unwrap();
+    assert_eq!((draft["attachmentType"].as_str(), draft["additionalScreenshotCount"].as_i64(), draft["title"].as_str()), (Some("screenshot"), Some(1), Some("Load the orders")));
+    assert!(seen[1].body_bytes.starts_with(&[0x89, b'P', b'N', b'G']) && seen[2].body_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+    let note: Value = serde_json::from_str(&seen[5].body).unwrap();
+    let steps = note["steps"].as_array().unwrap();
+    assert!(steps[0]["title"].as_str().unwrap().starts_with("Go to 127.0.0.1"));
+    assert_eq!((steps[1]["title"].as_str(), steps[1]["text"].as_str()), (Some("Load the orders"), Some("This fetches the list.")));
+    let (x, y) = (steps[1]["mark"]["x"].as_f64().unwrap(), steps[1]["mark"]["y"].as_f64().unwrap());
+    assert!(x > 0.0 && x < 1.0 && y > 0.0 && y < 1.0);
+    assert_eq!((steps[2]["image"].is_null(), steps[2]["text"].as_str()), (true, Some("Every order is listed now.")));
+    assert_eq!(client.call("cancel", json!({})).1["cancelled"], false);
+}
+
 /// Kills the child when the test ends, even when it fails.
 struct Kill(Child);
 

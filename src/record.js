@@ -10,9 +10,9 @@ const MAX_BODY_READS = 50
 // { startedAt, durationMs, url, viewport, events, warnings }. `add` and `offset` let the caller put its own
 // events (steps, assertions) on the same clock.
 export async function recordPage(page, browserName, videoPath) {
-  await page.screencast.start({ path: videoPath, size: page.viewportSize() ?? undefined })
+  if (videoPath) await page.screencast.start({ path: videoPath, size: page.viewportSize() ?? undefined })
   const startedAt = Date.now()
-  await page.screencast.showActions().catch(() => {}) // marks each click and fill in the video
+  if (videoPath) await page.screencast.showActions().catch(() => {}) // marks each click and fill in the video
   const events = []
   const warnings = []
   const offset = () => Date.now() - startedAt
@@ -76,14 +76,14 @@ export async function recordPage(page, browserName, videoPath) {
     // Screencast frames arrive after the page paints, so stopping right after the last assertion drops the final
     // state from the video. Hold it on screen briefly so the reviewer sees the result the test checked.
     // ponytail: fixed hold, wait for the next frame via screencast onFrame if 1s proves too short or too long.
-    await page.waitForTimeout(1000).catch(() => {})
+    if (videoPath) await page.waitForTimeout(1000).catch(() => {})
     const url = cleanUrl(page.url())
     for (const request of requests.values()) {
       add('network', 'http.request', request.data, { ...request.details, state: 'incomplete' }, request.at)
     }
     const durationMs = offset()
     await cdp?.detach().catch(() => {})
-    await page.screencast.stop()
+    if (videoPath) await page.screencast.stop()
     return { startedAt, durationMs, url, viewport: page.viewportSize(), events, warnings }
   }
 

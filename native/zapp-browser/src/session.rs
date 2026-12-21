@@ -37,6 +37,7 @@ use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, process::Child, task::JoinHandle};
 
 use crate::{
+    guide::{Note, Shot},
     clean::{self, clean_headers, clean_text, clean_url},
     locator::{RESOLVE_JS, SNAPSHOT_JS, describe_target},
 };
@@ -461,18 +462,23 @@ pub struct Session {
     pub asserts: (u32, u32),
     pub filled: HashSet<String>,
     pub stopped: Option<Recording>,
+    pub guide: bool,
+    pub shots: Vec<Shot>,
+    pub pending: Option<Note>,
     browser: Browser,
     attached: bool,
     tasks: Vec<JoinHandle<()>>,
-    ffmpeg: Child,
+    ffmpeg: Option<Child>,
     ffmpeg_in: Arc<tokio::sync::Mutex<Option<tokio::process::ChildStdin>>>,
     last_frame: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 impl Session {
     /// Launches Chrome and starts recording a blank page.
-    pub async fn start(title: String, viewport: (u32, u32), dir: PathBuf, choice: BrowserChoice) -> Result<Session, String> {
-        ffmpeg_present().await?;
+    pub async fn start(title: String, viewport: (u32, u32), dir: PathBuf, choice: BrowserChoice, guide: bool) -> Result<Session, String> {
+        if !guide {
+            ffmpeg_present().await?;
+        }
         let (width, height) = viewport;
         let size = || Viewport { width, height, device_scale_factor: Some(1.0), emulating_mobile: false, is_landscape: width >= height, has_touch: false };
         let (mut browser, mut handler, attached) = match &choice.cdp {
@@ -498,6 +504,14 @@ impl Session {
 
         let rec = Recorder::new();
         tasks.extend(capture(&page, &rec).await?);
+
+        if guide {
+            return Ok(Session {
+                title, viewport, video_path: dir.join("zapp.webm"), dir, page, rec, asserts: (0, 0), filled: HashSet::new(), stopped: None,
+                guide, shots: Vec::new(), pending: None, browser, attached, tasks, ffmpeg: None,
+                ffmpeg_in: Arc::default(), last_frame: Arc::default(),
+            });
+        }
 
         // Video: JPEG screencast frames into ffmpeg, timestamped by arrival, VP8 at about 1.5 Mbps.
         let video_path = dir.join("zapp.webm");
@@ -545,8 +559,20 @@ impl Session {
 
         Ok(Session {
             title, viewport, dir, video_path, page, rec, asserts: (0, 0), filled: HashSet::new(), stopped: None,
-            browser, attached, tasks, ffmpeg, ffmpeg_in, last_frame,
+            guide, shots: Vec::new(), pending: None, browser, attached, tasks, ffmpeg: Some(ffmpeg), ffmpeg_in, last_frame,
         })
+    }
+
+    pub fn add_shot(&mut self, png: Vec<u8>, title: String, mark: Option<(f64, f64)>) {
+        let note = self.pending.take();
+        let title = note.as_ref().and_then(|note| note.title.clone()).unwrap_or(title);
+        self.shots.push(Shot { png: Some(png), title: Some(title), text: note.map(|note| note.text).unwrap_or_default(), mark });
+    }
+
+    pub fn flush_note(&mut self) {
+        if let Some(note) = self.pending.take() {
+            self.shots.push(Shot { png: None, title: note.title, text: note.text, mark: None });
+        }
     }
 
     /// Ends the recording: holds the last state on screen for a second, then finishes the video.
@@ -555,7 +581,9 @@ impl Session {
             return Ok(());
         }
         // ponytail: fixed hold like record.js, wait for the next frame if 1s proves too short or too long.
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        if !self.guide {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
         // Let responses that are still being read land before anything is called incomplete.
         self.rec.settle().await;
         let url = self.page.url().await.ok().flatten().and_then(|url| clean_url(&url));
@@ -573,6 +601,14 @@ impl Session {
             let inner = self.rec.inner.lock().unwrap();
             (inner.events.clone(), inner.warnings.clone(), self.rec.offset())
         };
+        if self.guide {
+            release(&mut self.browser, &self.page, self.attached).await;
+            for task in self.tasks.drain(..) {
+                task.abort();
+            }
+            self.stopped = Some(Recording { captured_at, timezone, duration_ms, url, events, warnings });
+            return Ok(());
+        }
         let _ = self.page.execute(StopScreencastParams::default()).await;
         // The screencast only sends frames when the page changes: write the last one again now so the video
         // lasts until the end of the session, then close ffmpeg's input so it finishes the file.
@@ -583,10 +619,11 @@ impl Session {
             }
             let _ = stdin.shutdown().await;
         }
-        let status = match tokio::time::timeout(Duration::from_secs(30), self.ffmpeg.wait()).await {
+        let ffmpeg = self.ffmpeg.as_mut().ok_or("ffmpeg is not running")?;
+        let status = match tokio::time::timeout(Duration::from_secs(30), ffmpeg.wait()).await {
             Ok(status) => status.map_err(err),
             Err(_) => {
-                let _ = self.ffmpeg.kill().await;
+                let _ = ffmpeg.kill().await;
                 Err("ffmpeg did not finish".to_owned())
             }
         };
@@ -610,7 +647,9 @@ impl Session {
         for task in self.tasks.drain(..) {
             task.abort();
         }
-        let _ = self.ffmpeg.kill().await;
+        if let Some(ffmpeg) = self.ffmpeg.as_mut() {
+            let _ = ffmpeg.kill().await;
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -836,6 +875,20 @@ pub async fn expect(page: &Page, target: Option<&Value>, what: Expectation<'_>) 
 pub async fn screenshot(page: &Page) -> Result<String, String> {
     let bytes = page.screenshot(ScreenshotParams::builder().build()).await.map_err(err)?;
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+pub async fn guide_capture(page: &Page, target: Option<&Value>) -> Result<(Vec<u8>, Option<(f64, f64)>), String> {
+    let mut center = None;
+    if let Some(target) = target {
+        mark(page, target, ACTION_TIMEOUT).await?;
+        let element = page.find_element(MARK).await.map_err(err)?;
+        element.scroll_into_view().await.map_err(err)?;
+        let area = element.bounding_box().await.map_err(err)?;
+        let view: Value = page.evaluate("({ width: innerWidth, height: innerHeight })".to_owned()).await.map_err(err)?.into_value().map_err(err)?;
+        center = crate::guide::mark_from(area.x, area.y, area.width, area.height, (view["width"].as_f64().unwrap_or(0.0), view["height"].as_f64().unwrap_or(0.0)));
+    }
+    let png = page.screenshot(ScreenshotParams::builder().build()).await.map_err(err)?;
+    Ok((png, center))
 }
 
 const SNAPSHOT_LINES: usize = 250;

@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use crate::{
     auth,
     clean::{clean_text, clean_url, first_lines, redact_filled},
+    guide,
     locator::{check_target, check_url, describe_target},
     report,
     session::{self, Expectation, Session, err},
@@ -48,11 +49,12 @@ fn tools() -> Vec<(&'static str, &'static str, Value)> {
                 "viewport": { "type": "object", "properties": { "width": { "type": "number" }, "height": { "type": "number" } }, "description": "Default 1280x720." },
                 "downloadChromium": { "type": "boolean", "description": "Only after the user agreed: download Chromium once when no Chrome, Chromium or Edge is installed." },
                 "cdpEndpoint": { "type": "string", "description": "Use a browser that is already running with remote debugging (for example Moli at http://127.0.0.1:9333) instead of launching one." },
+                "mode": { "type": "string", "enum": ["video", "guide"], "description": "video (default): a recording with a verdict, to prove a change. guide: a step-by-step guide like Tango: every navigate, click, fill, press and select becomes a step with a screenshot, and finish returns the notes link. A guide needs no ffmpeg." },
             },
         })),
         ("navigate", "Go to a URL.", json!({ "type": "object", "required": ["url"], "properties": { "url": string } })),
         ("click", "Click an element.", json!({ "type": "object", "required": ["target"], "properties": { "target": target } })),
-        ("fill", "Type into an input. The value is not recorded as an event, but it can show in the video (except in password fields) and in request bodies the page sends; request-body fields exactly equal to it are redacted before upload. Do not type real secrets.",
+        ("fill", "Type into an input. The value is not recorded as an event, but it can show in the video (except in password fields) and in request bodies the page sends; request-body fields exactly equal to it are redacted before upload. In a guide the step screenshot is taken before the text is typed, but later screenshots can show the field filled. Do not type real secrets.",
             json!({ "type": "object", "required": ["target", "value"], "properties": { "target": target, "value": string } })),
         ("press", "Press a key, e.g. Enter or Control+A.", json!({ "type": "object", "required": ["key"], "properties": { "key": string } })),
         ("select", "Choose an option (by value or label) in a select.",
@@ -61,9 +63,10 @@ fn tools() -> Vec<(&'static str, &'static str, Value)> {
         ("screenshot", "A PNG screenshot of the page, for when the tree is not enough. Not recorded.", json!({ "type": "object", "properties": {} })),
         ("expect", "Check something and record it as a pass or fail assertion: target visible (true or false), target contains text, or the page url contains a string. Give one of visible, text, url.",
             json!({ "type": "object", "properties": { "target": target, "visible": { "type": "boolean" }, "text": string, "url": string } })),
-        ("note", "Say why you are doing the next step. Recorded as a step on the timeline.", json!({ "type": "object", "required": ["text"], "properties": { "text": string } })),
-        ("finish", "Stop recording, upload to Zapp and return the report link. Give the verdict and a short summary.",
-            json!({ "type": "object", "required": ["verdict", "summary"], "properties": { "verdict": { "type": "string", "enum": ["pass", "fail"] }, "summary": string, "saveTest": { "type": "boolean", "description": "Save the session as a test case for Repeat test in Zapp Desktop." } } })),
+        ("note", "Say why you are doing the next step. Recorded as a step on the timeline. In a guide session it is the description of the next step (title overrides the automatic one, like Click \"Save\"); a note that no action follows becomes a text-only step.",
+            json!({ "type": "object", "required": ["text"], "properties": { "text": string, "title": { "type": "string", "description": "Guide sessions only: the title of the next step." } } })),
+        ("finish", "Stop recording, upload to Zapp and return the report link. A proof session needs the verdict and a short summary. A guide session needs only the summary and returns url (the report) and notesUrl (the step-by-step notes).",
+            json!({ "type": "object", "required": ["summary"], "properties": { "verdict": { "type": "string", "enum": ["pass", "fail"] }, "summary": string, "saveTest": { "type": "boolean", "description": "Save the session as a test case for Repeat test in Zapp Desktop." } } })),
         ("cancel", "Throw the session away without uploading.", json!({ "type": "object", "properties": {} })),
         ("get_report", "Read a Zapp report from its share link, without opening a browser: title, description, environment and what went wrong (console errors, failed requests, failed step, last action); signed in, also its comments and linked resources. Start here, then use get_console_logs, get_network_requests, get_network_request, get_actions, get_user_steps, get_report_chapters, list_screens and get_screen_at. Public and link-shared reports work without a sign-in (a link with #share=<token> too); a private report needs the login tool first.",
             json!({ "type": "object", "required": ["url"], "properties": { "url": { "type": "string", "description": "The report link, e.g. https://zapp.example/app/s/<id>." } } })),
@@ -237,7 +240,8 @@ impl Mcp {
                 let url = string("url");
                 check_url(&url)?;
                 let page = self.session()?.page.clone();
-                self.step_raw(&format!("goto {url}"), async move {
+                let title = guide::page_title(&url);
+                self.guided(title, None, true, &format!("goto {url}"), async move {
                     page.goto(url.as_str()).await.map_err(err)?;
                     Ok(url_result(&page).await)
                 })
@@ -248,14 +252,18 @@ impl Mcp {
                 let target = args["target"].clone();
                 let label = format!("click {}", describe_target(&target)?);
                 let page = self.session()?.page.clone();
-                self.step_raw(&label, async move { session::click(&page, &target).await.map(|()| json!({ "clicked": true })) }).await.map(Out::Json)
+                let title = guide::step_title("Click", &target, None);
+                let at = target.clone();
+                self.guided(title, Some(&at), false, &label, async move { session::click(&page, &target).await.map(|()| json!({ "clicked": true })) }).await.map(Out::Json)
             }
             "fill" => {
                 let (target, value) = (args["target"].clone(), string("value"));
                 let label = format!("fill {} (value not recorded)", describe_target(&target)?);
                 let page = self.session()?.page.clone();
                 let typed = value.clone();
-                let result = self.step_raw(&label, async move { session::fill(&page, &target, &typed).await.map(|()| json!({ "filled": true })) }).await?;
+                let title = guide::step_title("Type in", &target, None);
+                let at = target.clone();
+                let result = self.guided(title, Some(&at), false, &label, async move { session::fill(&page, &target, &typed).await.map(|()| json!({ "filled": true })) }).await?;
                 if !value.is_empty() {
                     self.session()?.filled.insert(value);
                 }
@@ -265,19 +273,30 @@ impl Mcp {
                 let key = string("key");
                 let page = self.session()?.page.clone();
                 let pressed = key.clone();
-                self.step_raw(&format!("press {key}"), async move { session::press(&page, &pressed).await.map(|()| json!({ "pressed": pressed })) }).await.map(Out::Json)
+                self.guided(format!("Press {key}"), None, true, &format!("press {key}"), async move { session::press(&page, &pressed).await.map(|()| json!({ "pressed": pressed })) }).await.map(Out::Json)
             }
             "select" => {
                 let (target, value) = (args["target"].clone(), string("value"));
                 let label = format!("select {} in {}", json!(value), describe_target(&target)?);
                 let page = self.session()?.page.clone();
-                self.step_raw(&label, async move { session::select(&page, &target, &value).await.map(|()| json!({ "selected": value })) }).await.map(Out::Json)
+                let title = guide::step_title("Select", &target, Some(&value));
+                let at = target.clone();
+                self.guided(title, Some(&at), false, &label, async move { session::select(&page, &target, &value).await.map(|()| json!({ "selected": value })) }).await.map(Out::Json)
             }
             "snapshot" => session::snapshot(&self.session()?.page).await.map(Out::Json),
             "screenshot" => session::screenshot(&self.session()?.page).await.map(Out::Image),
             "expect" => self.expect(args).await.map(Out::Json),
             "note" => {
-                self.session()?.rec.mark(&format!("Note: {}", string("text")), false);
+                let (text, title) = (string("text"), args["title"].as_str().map(str::to_owned));
+                let session = self.session()?;
+                if session.guide {
+                    if text.trim().is_empty() {
+                        return Err("A note needs some text.".to_owned());
+                    }
+                    session.flush_note();
+                    session.pending = Some(guide::Note { title, text: text.clone() });
+                }
+                session.rec.mark(&format!("Note: {text}"), false);
                 Ok(Out::Json(json!({ "noted": true })))
             }
             "finish" => self.finish(&string("verdict"), &string("summary"), args["saveTest"].as_bool() == Some(true)).await.map(Out::Json),
@@ -378,7 +397,8 @@ impl Mcp {
         }
         let choice = session::BrowserChoice { download: args["downloadChromium"].as_bool() == Some(true), cdp };
         let dir = session::temp_dir()?;
-        match Session::start(args["title"].as_str().unwrap_or_default().to_owned(), viewport, dir.clone(), choice).await {
+        let guide = args["mode"].as_str() == Some("guide");
+        match Session::start(args["title"].as_str().unwrap_or_default().to_owned(), viewport, dir.clone(), choice, guide).await {
             Ok(session) => self.session = Some(session),
             Err(error) => {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -391,7 +411,8 @@ impl Mcp {
         self.upload = upload::Upload::default();
         self.published = None;
         let page = self.session()?.page.clone();
-        let result = self.step_raw(&format!("goto {url}"), async move {
+        let title = guide::page_title(&url);
+        let result = self.guided(title, None, true, &format!("goto {url}"), async move {
             page.goto(url.as_str()).await.map_err(err)?;
             let mut result = url_result(&page).await;
             result["started"] = json!(true);
@@ -400,6 +421,29 @@ impl Mcp {
         .await;
         self.action_failed = result.is_err();
         result
+    }
+
+    /// In a guide session an action also becomes a step with a screenshot: taken before a click, fill or select (with
+    /// the element's centre as the mark), after a navigation or key press. Elsewhere it is just `step_raw`.
+    async fn guided(&mut self, title: String, target: Option<&Value>, after: bool, label: &str, work: impl Future<Output = Result<Value, String>>) -> Result<Value, String> {
+        let session = self.session()?;
+        if !session.guide {
+            return self.step_raw(label, work).await;
+        }
+        if session.shots.len() >= guide::MAX_STEPS {
+            return Err(format!("A guide holds at most {} steps. Call finish.", guide::MAX_STEPS));
+        }
+        let page = session.page.clone();
+        let before = if after { None } else { session::guide_capture(&page, target).await.ok() };
+        let mut result = self.step_raw(label, work).await?;
+        let (png, mark) = match before {
+            Some(captured) => captured,
+            None => session::guide_capture(&page, None).await?,
+        };
+        let session = self.session()?;
+        session.add_shot(png, title, mark);
+        result["step"] = json!(session.shots.len());
+        Ok(result)
     }
 
     /// Runs `work` and puts it on the timeline as an `action.api` step, with the failure if it fails.
@@ -465,6 +509,37 @@ impl Mcp {
         let (url, token, workspace) = auth::resolve_config(env).await?.require()?;
         if self.destination != (url.clone(), workspace.clone()) {
             return Err("Restore the Zapp server and workspace that started this session.".to_owned());
+        }
+        if session.guide {
+            session.flush_note();
+            if session.stopped.is_none() {
+                session.stop().await?;
+            }
+            let recording = session.stopped.as_ref().ok_or("The session did not stop")?;
+            let mut events = recording.events.clone();
+            redact_filled(&mut events, &session.filled);
+            events.sort_by_key(|event| event["offsetMs"].as_u64().unwrap_or(0));
+            let mut lines = vec![summary.to_owned()];
+            lines.extend(recording.warnings.clone());
+            let report = upload::GuideReport {
+                title: session.title.chars().take(300).collect(),
+                description: lines.join("\n").chars().take(11_000).collect(),
+                environment: json!({
+                    "capturedAt": recording.captured_at, "url": recording.url, "os": os_name(), "osVersion": os_version(), "browser": "chromium",
+                    "windowWidth": session.viewport.0, "windowHeight": session.viewport.1, "timezone": recording.timezone,
+                }),
+                shots: std::mem::take(&mut session.shots),
+                events,
+                duration_ms: recording.duration_ms as f64,
+            };
+            let (link, notes, steps) = upload::publish_guide(&url, &token, &workspace, report).await?;
+            if let Some(session) = self.session.take() {
+                let _ = std::fs::remove_dir_all(&session.dir);
+            }
+            return Ok(json!({ "url": link, "notesUrl": notes, "steps": steps }));
+        }
+        if verdict.is_empty() {
+            return Err("verdict is required (pass or fail) to finish a proof session.".to_owned());
         }
         if session.stopped.is_none() {
             session.rec.mark(&format!("Verdict {}: {summary}", verdict.to_uppercase()), verdict == "fail");

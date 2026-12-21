@@ -84,7 +84,7 @@ export function reportText(test, result, recording) {
   return { title, description: lines.join('\n').slice(0, 11_000) }
 }
 
-async function call(config, path, init) {
+export async function call(config, path, init) {
   const base = new URL(config.url)
   const endpoint = `${base.origin}${base.pathname.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`
   const response = await fetch(endpoint, {

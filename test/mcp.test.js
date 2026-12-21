@@ -188,6 +188,54 @@ test('a session against the example app records steps and uploads once, without 
   assert.equal((await call(mcp, 'cancel')).value.cancelled, false, 'the session is over after finish')
 })
 
+test('a guide session turns each action into a step with a screenshot, a click mark and the agent\'s words', async (context) => {
+  const port = await freePort()
+  const app = spawn(process.execPath, ['example/server.js'], { env: { ...process.env, PORT: String(port) }, stdio: 'ignore' })
+  context.after(() => app.kill())
+  const base = `http://127.0.0.1:${port}`
+  for (let tries = 0; ; tries++) {
+    try { await fetch(base); break } catch { if (tries > 50) throw new Error('example server did not start'); await new Promise((resolve) => setTimeout(resolve, 100)) }
+  }
+
+  const published = []
+  const mcp = createMcp({
+    getConfig: async () => config,
+    upload: () => assert.fail('a guide is not a video report'),
+    publishGuide: async (cfg, guide) => { published.push({ cfg, guide }); return { url: 'https://zapp.test/s/g1', notesUrl: 'https://zapp.test/n/g1', steps: guide.shots.length } },
+  })
+  context.after(() => mcp.close())
+
+  const started = (await call(mcp, 'start_session', { url: base, title: 'Load the orders', mode: 'guide' })).value
+  assert.deepEqual([started.started, started.step], [true, 1])
+  await call(mcp, 'note', { text: 'This fetches the list.', title: 'Load the orders' })
+  assert.deepEqual([(await call(mcp, 'click', { target: { role: 'button', name: 'Load orders' } })).value.step], [2])
+  assert.equal((await call(mcp, 'expect', { target: { testId: 'orders' }, text: '#1002 Grinder' })).value.pass, true)
+  assert.match((await call(mcp, 'click', { target: { testId: 'absent' } })).value, /Timeout|waiting for/)
+  await call(mcp, 'note', { text: 'Every order is listed now.' })
+  assert.match((await call(mcp, 'note', { text: '   ' })).value, /needs some text/)
+
+  const done = await call(mcp, 'finish', { summary: 'How to load the orders' })
+  assert.deepEqual(done.value, { url: 'https://zapp.test/s/g1', notesUrl: 'https://zapp.test/n/g1', steps: 3 })
+  assert.equal(published.length, 1)
+  const { shots, title, events } = published[0].guide
+  assert.equal(title, 'Load the orders')
+  assert.match(shots[0].title, /^Go to 127\.0\.0\.1/)
+  assert.deepEqual([shots[1].title, shots[1].text], ['Load the orders', 'This fetches the list.'])
+  assert.deepEqual([shots[2].png, shots[2].text, shots[2].title], [null, 'Every order is listed now.', undefined])
+  for (const shot of shots.slice(0, 2)) assert.equal(shot.png.subarray(0, 4).toString('hex'), '89504e47')
+  assert.equal(shots[0].mark, undefined)
+  assert.ok(shots[1].mark.x > 0 && shots[1].mark.x < 1 && shots[1].mark.y > 0 && shots[1].mark.y < 1)
+  assert.ok(events.some((event) => event.kind === 'action.expect'))
+  assert.match((await call(mcp, 'finish', { summary: 'again' })).value, /No session/)
+})
+
+test('a proof session still needs a verdict', async (context) => {
+  const mcp = createMcp({ getConfig: async () => config, upload: async () => 'https://zapp.test/s/x' })
+  context.after(() => mcp.close())
+  assert.equal((await call(mcp, 'start_session', { url: 'about:blank', title: 'p' })).value.started, true)
+  assert.match((await call(mcp, 'finish', { summary: 's' })).value, /verdict is required/)
+})
+
 test('the stdio server answers one JSON message per line', async () => {
   const child = spawn(process.execPath, ['src/cli.js', 'mcp'], { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, ZAPP_CONFIG_DIR: '/nonexistent' } })
   let out = ''

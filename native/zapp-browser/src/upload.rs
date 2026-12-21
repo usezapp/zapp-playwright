@@ -167,6 +167,82 @@ pub async fn publish(
     Ok((id.to_owned(), link.to_owned()))
 }
 
+pub struct GuideReport {
+    pub title: String,
+    pub description: String,
+    pub environment: Value,
+    pub shots: Vec<crate::guide::Shot>,
+    pub events: Vec<Value>,
+    pub duration_ms: f64,
+}
+
+async fn put_artifact(api: &Api<'_>, id: &str, kind: &str, target: &Value, body: Vec<u8>, content_type: &str) -> Result<(), String> {
+    if let (Some("PUT"), Some(url)) = (target["method"].as_str(), target["url"].as_str().filter(|url| url.starts_with("https://"))) {
+        let mut request = api.client.put(url);
+        match target["headers"].as_object() {
+            Some(headers) => {
+                for (name, value) in headers {
+                    if let Some(value) = value.as_str() {
+                        request = request.header(name.as_str(), value);
+                    }
+                }
+            }
+            None => request = request.header("Content-Type", content_type),
+        }
+        if request.body(body.clone()).send().await.is_ok_and(|response| response.status().is_success()) {
+            return Ok(());
+        }
+    }
+    api.call(Method::PUT, &format!("/api/v1/captures/{id}/upload/{kind}"), content_type, body, None).await.map(|_| ())
+}
+
+pub async fn publish_guide(url: &str, token: &str, workspace: &str, report: GuideReport) -> Result<(String, String, usize), String> {
+    let api = Api { client: client(), url, token, workspace };
+    let pictures: Vec<&Vec<u8>> = report.shots.iter().filter_map(|shot| shot.png.as_ref()).collect();
+    if pictures.is_empty() {
+        return Err("A guide needs at least one step with a screenshot.".to_owned());
+    }
+    let mut request = json!({
+        "attachmentType": "screenshot", "captureContentType": "image/png", "hasDebuggerPayload": !report.events.is_empty(),
+        "title": report.title, "description": report.description, "environment": report.environment,
+    });
+    if pictures.len() > 1 {
+        request["additionalScreenshotCount"] = json!(pictures.len() - 1);
+    }
+    let json_type = "application/json";
+    let draft = api.call(Method::POST, "/api/v1/captures/upload-sessions", json_type, request.to_string().into_bytes(), Some(uuid())).await?;
+    let raw = draft["bugReportId"].as_str().ok_or("upload-sessions: no bugReportId in the response")?;
+    let id: String = url::form_urlencoded::byte_serialize(raw.as_bytes()).collect();
+    put_artifact(&api, &id, "capture", &draft["captureUpload"], pictures[0].clone(), "image/png").await?;
+    for (index, picture) in pictures.iter().enumerate().skip(1) {
+        put_artifact(&api, &id, &format!("screenshot-{}", index - 1), &draft["additionalUploads"][index - 1], (*picture).clone(), "image/png").await?;
+    }
+    if !report.events.is_empty() {
+        let mut payload = json!({ "events": report.events });
+        let rounded = report.duration_ms.round();
+        if rounded > 0.0 {
+            payload["durationMs"] = json!(rounded as i64);
+        }
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+        gzip.write_all(payload.to_string().as_bytes()).map_err(|e| e.to_string())?;
+        let gzipped = gzip.finish().map_err(|e| e.to_string())?;
+        put_artifact(&api, &id, "debugger", &draft["debuggerUpload"], gzipped, json_type).await?;
+    }
+    let published = api
+        .call(Method::POST, &format!("/api/v1/captures/{id}/finalize"), json_type, json!({ "debuggerContentEncoding": "gzip" }).to_string().into_bytes(), None)
+        .await?;
+    let link = published["shareUrl"].as_str().ok_or("finalize: no shareUrl in the response")?.to_owned();
+    let notes = match link.rsplit_once("/s/") {
+        Some((head, tail)) => format!("{head}/n/{tail}"),
+        None => link.clone(),
+    };
+    let body = json!({ "title": report.title, "steps": crate::guide::note_steps(&report.shots) });
+    api.call(Method::PUT, &format!("/api/v1/reports/{id}/note"), json_type, body.to_string().into_bytes(), None)
+        .await
+        .map_err(|error| format!("The screenshots were saved as {link}, but the notes could not be created: {error}"))?;
+    Ok((link, notes, report.shots.len()))
+}
+
 pub async fn save_test(
     url: &str,
     token: &str,
@@ -230,5 +306,35 @@ mod tests {
         let payload: Value = serde_json::from_str(&text).unwrap();
         assert_eq!((payload["durationMs"].as_i64(), payload["events"].as_array().map(Vec::len)), (Some(1234), Some(1)));
         assert_eq!(serde_json::from_str::<Value>(&seen[3].body).unwrap(), json!({ "debuggerContentEncoding": "gzip" }));
+    }
+
+    #[tokio::test]
+    async fn a_guide_uploads_its_screenshots_then_creates_the_notes() {
+        let fake = Fake::start(|request| match request.path.as_str() {
+            "/api/v1/captures/upload-sessions" => ok(r#"{"bugReportId":"r1"}"#),
+            p if p.ends_with("/finalize") => ok(r#"{"shareUrl":"https://zapp.test/app/s/r1"}"#),
+            _ => (204, String::new()),
+        });
+        let shot = |png: Option<Vec<u8>>, title: &str, text: &str| crate::guide::Shot { png, title: Some(title.to_owned()), text: text.to_owned(), mark: None };
+        let (link, notes, steps) = publish_guide(&fake.origin, "zk_test", "w1", GuideReport {
+            title: "How to pay".into(), description: "d".into(), environment: json!({}), duration_ms: 10.0,
+            shots: vec![shot(Some(b"one".to_vec()), "Open", ""), shot(Some(b"two".to_vec()), "Pay", "Press the button"), shot(None, "Done", "That is all")],
+            events: vec![json!({ "category": "console", "kind": "console.log", "offsetMs": 5, "data": { "message": "hi" } })],
+        })
+        .await
+        .unwrap();
+        assert_eq!((link.as_str(), notes.as_str(), steps), ("https://zapp.test/app/s/r1", "https://zapp.test/app/n/r1", 3));
+        let seen = fake.seen();
+        let calls: Vec<String> = seen.iter().map(|call| format!("{} {}", call.method, call.path)).collect();
+        assert_eq!(calls, [
+            "POST /api/v1/captures/upload-sessions", "PUT /api/v1/captures/r1/upload/capture", "PUT /api/v1/captures/r1/upload/screenshot-0",
+            "PUT /api/v1/captures/r1/upload/debugger", "POST /api/v1/captures/r1/finalize", "PUT /api/v1/reports/r1/note",
+        ]);
+        let session: Value = serde_json::from_str(&seen[0].body).unwrap();
+        assert_eq!((session["attachmentType"].as_str(), session["additionalScreenshotCount"].as_i64()), (Some("screenshot"), Some(1)));
+        assert_eq!((seen[1].body_bytes.as_slice(), seen[2].body_bytes.as_slice()), (&b"one"[..], &b"two"[..]));
+        let note: Value = serde_json::from_str(&seen[5].body).unwrap();
+        assert_eq!(note["steps"][2], json!({ "image": null, "text": "That is all", "title": "Done" }));
+        assert_eq!(note["steps"][1]["image"], 1);
     }
 }

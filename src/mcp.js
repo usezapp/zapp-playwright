@@ -11,6 +11,7 @@ import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { login, requireConfig, resolveConfig } from './auth.js'
 import { cleanText, cleanUrl } from './clean.js'
+import { MAX_STEPS, markFrom, pageTitle, stepTitle, uploadGuide } from './guide.js'
 import { checkTarget, describeTarget, locatorFor } from './locator.js'
 import { openReport } from './report-read.js'
 import { upload as uploadReport, firstLines, networkSummary } from './reporter.js'
@@ -45,23 +46,27 @@ const TOOLS = {
         viewport: { type: 'object', properties: { width: { type: 'number' }, height: { type: 'number' } }, description: 'Default 1280x720.' },
         downloadChromium: { type: 'boolean', description: 'Only after the user agreed: download Chromium once when no Chrome, Chromium or Edge is installed.' },
         cdpEndpoint: { ...string, description: 'Use a browser that is already running with remote debugging (for example Moli at http://127.0.0.1:9333) instead of launching one.' },
+        mode: { ...string, enum: ['video', 'guide'], description: 'video (default): a recording with a verdict, to prove a change. guide: a step-by-step guide like Tango: every navigate, click, fill, press and select becomes a step with a screenshot, and finish returns the notes link. A guide needs no ffmpeg.' },
       },
     },
     run: (args, ctx) => ctx.start(args),
   },
   navigate: {
     description: 'Go to a URL.', schema: { type: 'object', required: ['url'], properties: { url: string } },
-    run: ({ url }, ctx) => { checkUrl(url); return ctx.step('action.api', `goto ${url}`, async (page) => { await page.goto(url); return { url: cleanUrl(page.url()) } }) },
+    run: ({ url }, ctx) => {
+      checkUrl(url)
+      return ctx.act({ title: () => pageTitle(url), when: 'after', label: `goto ${url}` }, async (page) => { await page.goto(url); return { url: cleanUrl(page.url()) } })
+    },
   },
   click: {
     description: 'Click an element.', schema: { type: 'object', required: ['target'], properties: { target } },
-    run: ({ target: where }, ctx) => ctx.step('action.api', `click ${describeTarget(where)}`, async (page) => { await locatorFor(page, where).click(); return { clicked: true } }),
+    run: ({ target: where }, ctx) => ctx.act({ title: () => stepTitle('Click', where), where, label: `click ${describeTarget(where)}` }, async (page) => { await locatorFor(page, where).click(); return { clicked: true } }),
   },
   fill: {
-    description: 'Type into an input. The value is not recorded as an event, but it can show in the video (except in password fields) and in request bodies the page sends; request-body fields exactly equal to it are redacted before upload. Do not type real secrets.',
+    description: 'Type into an input. The value is not recorded as an event, but it can show in the video (except in password fields) and in request bodies the page sends; request-body fields exactly equal to it are redacted before upload. In a guide the step screenshot is taken before the text is typed, but later screenshots can show the field filled. Do not type real secrets.',
     schema: { type: 'object', required: ['target', 'value'], properties: { target, value: string } },
     // The label has no value on purpose. Password inputs show dots in the video; other fields show the text.
-    run: ({ target: where, value }, ctx) => ctx.step('action.api', `fill ${describeTarget(where)} (value not recorded)`, async (page) => {
+    run: ({ target: where, value }, ctx) => ctx.act({ title: () => stepTitle('Type in', where), where, label: `fill ${describeTarget(where)} (value not recorded)` }, async (page) => {
       await locatorFor(page, where).fill(value)
       if (value) ctx.session().filled.add(value)
       return { filled: true }
@@ -69,12 +74,12 @@ const TOOLS = {
   },
   press: {
     description: 'Press a key, e.g. Enter or Control+A.', schema: { type: 'object', required: ['key'], properties: { key: string } },
-    run: ({ key }, ctx) => ctx.step('action.api', `press ${key}`, async (page) => { await page.keyboard.press(key); return { pressed: key } }),
+    run: ({ key }, ctx) => ctx.act({ title: () => `Press ${key}`, when: 'after', label: `press ${key}` }, async (page) => { await page.keyboard.press(key); return { pressed: key } }),
   },
   select: {
     description: 'Choose an option (by value or label) in a select.',
     schema: { type: 'object', required: ['target', 'value'], properties: { target, value: string } },
-    run: ({ target: where, value }, ctx) => ctx.step('action.api', `select ${JSON.stringify(value)} in ${describeTarget(where)}`, async (page) => { await locatorFor(page, where).selectOption(value); return { selected: value } }),
+    run: ({ target: where, value }, ctx) => ctx.act({ title: () => stepTitle('Select', where, value), where, label: `select ${JSON.stringify(value)} in ${describeTarget(where)}` }, async (page) => { await locatorFor(page, where).selectOption(value); return { selected: value } }),
   },
   snapshot: {
     description: 'A compact accessibility tree of the page plus its data-testid elements, to pick targets with. Not recorded.',
@@ -101,14 +106,14 @@ const TOOLS = {
     run: (args, ctx) => ctx.expect(args),
   },
   note: {
-    description: 'Say why you are doing the next step. Recorded as a step on the timeline.',
-    schema: { type: 'object', required: ['text'], properties: { text: string } },
-    run: ({ text }, ctx) => ctx.mark(`Note: ${text}`),
+    description: 'Say why you are doing the next step. Recorded as a step on the timeline. In a guide session it is the description of the next step (title overrides the automatic one, like Click "Save"); a note that no action follows becomes a text-only step.',
+    schema: { type: 'object', required: ['text'], properties: { text: string, title: { ...string, description: 'Guide sessions only: the title of the next step.' } } },
+    run: ({ text, title }, ctx) => ctx.note({ text, title }),
   },
   finish: {
-    description: 'Stop recording, upload to Zapp and return the report link. Give the verdict and a short summary.',
+    description: 'Stop recording, upload to Zapp and return the report link. A proof session needs the verdict and a short summary. A guide session needs only the summary and returns url (the report) and notesUrl (the step-by-step notes).',
     schema: {
-      type: 'object', required: ['verdict', 'summary'],
+      type: 'object', required: ['summary'],
       properties: { verdict: { type: 'string', enum: ['pass', 'fail'] }, summary: string, saveTest: { type: 'boolean', description: 'Save the session as a test case for Repeat test in Zapp Desktop.' } },
     },
     run: (args, ctx) => ctx.finish(args),
@@ -266,7 +271,7 @@ async function closeBrowser({ browser, page, attached }) {
 }
 
 // `deps` lets tests replace the sign-in, the upload and the browser.
-export function createMcp({ getConfig = resolveConfig, upload = uploadReport, launchBrowser = launch, signIn = login } = {}) {
+export function createMcp({ getConfig = resolveConfig, upload = uploadReport, publishGuide = uploadGuide, launchBrowser = launch, signIn = login } = {}) {
   let current = null // the one session
   let signing = null
 
@@ -300,31 +305,73 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, la
       return current
     },
 
-    async start({ url, title, viewport = { width: 1280, height: 720 }, downloadChromium, cdpEndpoint }) {
+    async start({ url, title, viewport = { width: 1280, height: 720 }, downloadChromium, cdpEndpoint, mode = 'video' }) {
       if (current) throw new Error('A session is already running. Call finish or cancel first.')
       checkUrl(url)
       if (cdpEndpoint) checkCdpEndpoint(cdpEndpoint)
       requireConfig(await getConfig()) // fail before opening a browser
       const dir = await mkdtemp(join(tmpdir(), 'zapp-session-'))
+      const guide = mode === 'guide'
       let launched
       try {
         launched = await launchBrowser({ viewport, downloadChromium, cdpEndpoint })
         launched.page.setDefaultTimeout(ACTION_TIMEOUT_MS)
         const { recordPage } = await import('./record.js')
-        const videoFile = join(dir, 'zapp.webm')
+        const videoFile = guide ? null : join(dir, 'zapp.webm')
         const rec = await recordPage(launched.page, 'chromium', videoFile).catch(async (error) => {
-          if (!/ffmpeg/i.test(error.message)) throw error
+          if (guide || !/ffmpeg/i.test(error.message)) throw error
           await launched.page.screencast.stop().catch(() => {})
           await installBrowser('ffmpeg')
           return recordPage(launched.page, 'chromium', videoFile)
         })
-        current = { ...launched, rec, dir, title, videoPath: join(dir, 'zapp.webm'), viewport, asserts: { passed: 0, failed: 0 }, filled: new Set() }
+        current = {
+          ...launched, rec, dir, title, videoPath: videoFile, viewport, asserts: { passed: 0, failed: 0 }, filled: new Set(),
+          guide, shots: [], pending: null,
+        }
       } catch (error) {
         if (launched) await closeBrowser(launched)
         await rm(dir, { recursive: true, force: true })
         throw error
       }
-      return ctx.step('action.api', `goto ${url}`, async (page) => { await page.goto(url); return { started: true, url: cleanUrl(page.url()) } })
+      return ctx.act({ title: () => pageTitle(url), when: 'after', label: `goto ${url}` }, async (page) => { await page.goto(url); return { started: true, url: cleanUrl(page.url()) } })
+    },
+
+    async act({ title, where, when = 'before', label }, fn) {
+      const session = ctx.session()
+      if (!session.guide) return ctx.step('action.api', label, fn)
+      if (session.shots.length >= MAX_STEPS) throw new Error(`A guide holds at most ${MAX_STEPS} steps. Call finish.`)
+      const before = when === 'before' ? await ctx.capture(where).catch(() => null) : null
+      const result = await ctx.step('action.api', label, fn)
+      const shot = before ?? await ctx.capture(undefined)
+      ctx.addShot({ ...shot, title: title() })
+      return { ...result, step: session.shots.length }
+    },
+
+    async capture(where) {
+      const { page } = ctx.session()
+      let mark
+      if (where) {
+        const locator = locatorFor(page, where)
+        await locator.scrollIntoViewIfNeeded()
+        const box = await locator.boundingBox()
+        const view = page.viewportSize() ?? await page.evaluate(() => ({ width: innerWidth, height: innerHeight }))
+        mark = markFrom(box, view)
+      }
+      return { png: await page.screenshot(), mark }
+    },
+
+    addShot(shot) {
+      const session = ctx.session()
+      const pending = session.pending
+      session.pending = null
+      session.shots.push({ ...shot, title: pending?.title ?? shot.title, text: pending?.text ?? '' })
+    },
+
+    flushNote() {
+      const session = ctx.session()
+      if (!session.pending) return
+      session.shots.push({ png: null, title: session.pending.title, text: session.pending.text })
+      session.pending = null
     },
 
     // Runs `fn(page)` and puts it on the timeline as an action, with the failure if it throws.
@@ -347,6 +394,16 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, la
     mark(label, failed = false) {
       ctx.session().rec.add('action', 'action.step', { type: 'test.step', targetLabel: cleanText(label, 300), failed })
       return { noted: true }
+    },
+
+    note({ text, title }) {
+      const session = ctx.session()
+      if (session.guide) {
+        if (!text.trim()) throw new Error('A note needs some text.')
+        ctx.flushNote()
+        session.pending = { text, title }
+      }
+      return ctx.mark(`Note: ${text}`)
     },
 
     async expect({ target: where, visible, text: wanted, url }) {
@@ -380,9 +437,11 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, la
     async finish({ verdict, summary, saveTest }) {
       const session = current
       if (!session) throw new Error('No session. Call start_session first.')
+      if (!session.guide && !verdict) throw new Error('verdict is required (pass or fail) to finish a proof session.')
       const config = requireConfig(await getConfig())
       if (!session.stopped) {
-        ctx.mark(`Verdict ${verdict.toUpperCase()}: ${summary}`, verdict === 'fail')
+        if (session.guide) ctx.flushNote()
+        else ctx.mark(`Verdict ${verdict.toUpperCase()}: ${summary}`, verdict === 'fail')
         session.recording = await session.rec.stop()
         await closeBrowser(session)
         session.stopped = true
@@ -390,6 +449,19 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, la
       const { recording } = session
       const events = redactFilled([...recording.events], session.filled).sort((a, b) => a.offsetMs - b.offsetMs)
       const { passed, failed } = session.asserts
+      if (session.guide) {
+        const result = await publishGuide(config, {
+          title: session.title.slice(0, 300), description: [summary, ...recording.warnings].join('\n').slice(0, 11_000),
+          environment: {
+            capturedAt: new Date(recording.startedAt).toISOString(), url: recording.url, os: platform(), osVersion: release(), browser: 'chromium',
+            windowWidth: session.viewport.width, windowHeight: session.viewport.height, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+          },
+          shots: session.shots, events, durationMs: recording.durationMs,
+        })
+        await rm(session.dir, { recursive: true, force: true })
+        current = null
+        return result
+      }
       const lines = [`Agent session, verdict ${verdict.toUpperCase()}.`, summary, `Assertions: ${passed} passed, ${failed} failed.`]
       if (recording.warnings.length) lines.push('', ...recording.warnings)
       const link = await upload(config, {
