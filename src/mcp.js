@@ -12,6 +12,7 @@ import { createInterface } from 'node:readline'
 import { login, requireConfig, resolveConfig } from './auth.js'
 import { cleanText, cleanUrl } from './clean.js'
 import { checkTarget, describeTarget, locatorFor } from './locator.js'
+import { getActions, getConsoleLogs, getNetworkRequest, getNetworkRequests, getReport } from './report-read.js'
 import { upload as uploadReport, firstLines, networkSummary } from './reporter.js'
 
 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
@@ -115,6 +116,37 @@ const TOOLS = {
   cancel: {
     description: 'Throw the session away without uploading.', schema: { type: 'object', properties: {} },
     run: (_args, ctx) => ctx.cancel(),
+  },
+  get_report: {
+    description: 'Read a Zapp report from its share link, without opening a browser: title, description, environment and what went wrong (console errors, failed requests, failed step, last action). Start here, then use get_console_logs, get_network_requests, get_network_request and get_actions. Only public or link-shared reports; a link with #share=<token> works too.',
+    schema: { type: 'object', required: ['url'], properties: { url: { ...string, description: 'The report link, e.g. https://zapp.example/app/s/<id>.' } } },
+    run: ({ url }) => getReport(url),
+  },
+  get_actions: {
+    description: 'The steps and user actions of a report, in order, with the time on the recording and which failed.',
+    schema: { type: 'object', required: ['url'], properties: { url: string, limit: { type: 'number', description: 'Default 100.' } } },
+    run: ({ url, limit }) => getActions(url, { limit }),
+  },
+  get_console_logs: {
+    description: 'The console messages of a report with their level and time on the recording.',
+    schema: {
+      type: 'object', required: ['url'],
+      properties: { url: string, level: { type: 'string', description: 'Only this level, e.g. error or warn.' }, search: { ...string, description: 'At least 2 characters.' }, limit: { type: 'number', description: 'Default 100.' } },
+    },
+    run: ({ url, ...options }) => getConsoleLogs(url, options),
+  },
+  get_network_requests: {
+    description: 'The network requests of a report: id, time, method, status, url. failedOnly keeps the ones that failed or answered 4xx or 5xx. search looks inside urls and in recorded request and response bodies. Use an id with get_network_request for headers and bodies.',
+    schema: {
+      type: 'object', required: ['url'],
+      properties: { url: string, failedOnly: { type: 'boolean' }, search: { ...string, description: 'At least 2 characters.' }, limit: { type: 'number', description: 'Default 100.' } },
+    },
+    run: ({ url, ...options }) => getNetworkRequests(url, options),
+  },
+  get_network_request: {
+    description: 'One network request of a report with its request and response headers and bodies (bodies are trimmed to 4000 characters).',
+    schema: { type: 'object', required: ['url', 'requestId'], properties: { url: string, requestId: { ...string, description: 'The id from get_network_requests.' } } },
+    run: ({ url, requestId }) => getNetworkRequest(url, { requestId }),
   },
 }
 

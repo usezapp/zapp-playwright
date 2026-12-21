@@ -128,6 +128,15 @@ Linux x64 and arm64, Windows x64), published as optional npm packages per platfo
 | `note` | `{ text }` | Why the next step: recorded as a step |
 | `finish` | `{ verdict: "pass" \| "fail", summary }` | `{ url, verdict, assertions, summary }`: stops, uploads, returns the link |
 | `cancel` | `{}` | Throws the session away |
+| `get_report` | `{ url }` | Title, description, environment and what went wrong (console errors, failed requests, failed step, last action) |
+| `get_actions` | `{ url, limit? }` | The steps and user actions, with their time on the recording and which failed |
+| `get_console_logs` | `{ url, level?, search?, limit? }` | Console messages with level and time |
+| `get_network_requests` | `{ url, failedOnly?, search?, limit? }` | Requests with id, time, method, status, url |
+| `get_network_request` | `{ url, requestId }` | One request with headers and bodies (bodies trimmed to 4000 characters) |
+
+The `get_*` tools read a report from its share link (`https://<host>/app/s/<id>`, with `#share=<token>` for a
+link-only report) and need no browser and no session. They read public and link-shared reports only; a private report
+answers that it needs a sign-in.
 
 `target` is exactly one of `{ role, name? }`, `{ testId }`, `{ label }`, `{ text }`, `{ selector }`. One session
 runs at a time. `start_session` and `navigate` accept only `http(s)` URLs (and `about:blank`). `url` in `expect` matches when the page URL contains the string.

@@ -34,6 +34,12 @@ If a tool says you are not signed in, tell the user to run `npx @usezapp/playwri
 On a mistake you cannot recover from, `cancel()` and start again. Stop after 3 failed sessions and report the
 failure with its link.
 
+## Reading a report someone shared
+
+Given a Zapp report link, do not open a browser. Call `get_report({ url })` first, then `get_console_logs`,
+`get_network_requests` (with `failedOnly`) and `get_network_request` for headers and bodies, and `get_actions` for the
+steps. They read public and link-shared reports only.
+
 ## Without the MCP tools: a Playwright spec
 
 The runner records the video, console, network and every assertion, and uploads them to Zapp. You read one line

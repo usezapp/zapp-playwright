@@ -16,6 +16,7 @@ test('tools/list names every tool with a schema', async () => {
   const response = await createMcp().handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
   assert.deepEqual(response.result.tools.map((tool) => tool.name), [
     'login', 'start_session', 'navigate', 'click', 'fill', 'press', 'select', 'snapshot', 'screenshot', 'expect', 'note', 'finish', 'cancel',
+    'get_report', 'get_actions', 'get_console_logs', 'get_network_requests', 'get_network_request',
   ])
   assert.ok(response.result.tools.every((tool) => tool.description && tool.inputSchema.type === 'object'))
 })
@@ -200,5 +201,5 @@ test('the stdio server answers one JSON message per line', async () => {
   const byId = (id) => lines.find((line) => line.id === id)
   assert.equal(byId(1).result.serverInfo.name, 'zapp-playwright')
   assert.equal(byId(null).error.code, -32700)
-  assert.equal(byId(2).result.tools.length, 13)
+  assert.equal(byId(2).result.tools.length, 18)
 })
