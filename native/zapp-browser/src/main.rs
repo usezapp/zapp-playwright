@@ -8,6 +8,7 @@ mod clean;
 mod fake;
 mod locator;
 mod repeat;
+mod report;
 mod session;
 mod tools;
 mod upload;

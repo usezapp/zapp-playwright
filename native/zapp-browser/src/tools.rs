@@ -6,6 +6,7 @@ use crate::{
     auth,
     clean::{clean_text, clean_url, first_lines, redact_filled},
     locator::{check_target, check_url, describe_target},
+    report,
     session::{self, Expectation, Session, err},
     upload::{self, Report},
 };
@@ -64,6 +65,26 @@ fn tools() -> Vec<(&'static str, &'static str, Value)> {
         ("finish", "Stop recording, upload to Zapp and return the report link. Give the verdict and a short summary.",
             json!({ "type": "object", "required": ["verdict", "summary"], "properties": { "verdict": { "type": "string", "enum": ["pass", "fail"] }, "summary": string, "saveTest": { "type": "boolean", "description": "Save the session as a test case for Repeat test in Zapp Desktop." } } })),
         ("cancel", "Throw the session away without uploading.", json!({ "type": "object", "properties": {} })),
+        ("get_report", "Read a Zapp report from its share link, without opening a browser: title, description, environment and what went wrong (console errors, failed requests, failed step, last action); signed in, also its comments and linked resources. Start here, then use get_console_logs, get_network_requests, get_network_request, get_actions, get_user_steps, get_report_chapters, list_screens and get_screen_at. Public and link-shared reports work without a sign-in (a link with #share=<token> too); a private report needs the login tool first.",
+            json!({ "type": "object", "required": ["url"], "properties": { "url": { "type": "string", "description": "The report link, e.g. https://zapp.example/app/s/<id>." } } })),
+        ("get_actions", "The steps and user actions of a report, in order, with the time on the recording and which failed.",
+            json!({ "type": "object", "required": ["url"], "properties": { "url": string, "limit": { "type": "number", "description": "Default 100." } } })),
+        ("get_console_logs", "The console messages of a report with their level and time on the recording.",
+            json!({ "type": "object", "required": ["url"], "properties": { "url": string, "level": { "type": "string", "description": "Only this level, e.g. error or warn." }, "search": { "type": "string", "description": "At least 2 characters." }, "limit": { "type": "number", "description": "Default 100." } } })),
+        ("get_network_requests", "The network requests of a report: id, time, method, status, url. failedOnly keeps the ones that failed or answered 4xx or 5xx. search looks inside urls and in recorded request and response bodies. Use an id with get_network_request for headers and bodies.",
+            json!({ "type": "object", "required": ["url"], "properties": { "url": string, "failedOnly": { "type": "boolean" }, "search": { "type": "string", "description": "At least 2 characters." }, "limit": { "type": "number", "description": "Default 100." } } })),
+        ("get_network_request", "One network request of a report with its request and response headers and bodies (bodies are trimmed to 4000 characters).",
+            json!({ "type": "object", "required": ["url", "requestId"], "properties": { "url": string, "requestId": { "type": "string", "description": "The id from get_network_requests." } } })),
+        ("get_user_steps", "What the user did in a report as readable steps with times, for example Clicked \"Pay now\" button, Went to /checkout. Typed values are never recorded. Needs a sign-in.",
+            json!({ "type": "object", "required": ["url"], "properties": { "url": string } })),
+        ("get_report_chapters", "A report split into chapters at each navigation and each error, with start and end times in milliseconds. Needs a sign-in.",
+            json!({ "type": "object", "required": ["url"], "properties": { "url": string } })),
+        ("list_screens", "The screen snapshots taken while a report was recorded (what was on screen, as text): time, why it was taken, page url and title. Read one with get_screen_at. Needs a sign-in.",
+            json!({ "type": "object", "required": ["url"], "properties": { "url": string } })),
+        ("get_screen_at", "What was on screen at a time of a report (atMs, milliseconds on its timeline): the latest snapshot at or before it, with the page url, viewport, scroll position and a text outline of the page. Needs a sign-in.",
+            json!({ "type": "object", "required": ["url", "atMs"], "properties": { "url": string, "atMs": { "type": "number" } } })),
+        ("add_comment", "Comment on a report, optionally pinned to a time (offsetMs, milliseconds on its timeline). Workspace members only, and the sign-in must allow writing; with a read-only sign-in Zapp answers that a token with write access is needed.",
+            json!({ "type": "object", "required": ["url", "body"], "properties": { "url": string, "body": string, "offsetMs": { "type": "number" } } })),
     ]
 }
 
@@ -265,7 +286,29 @@ impl Mcp {
                 }
                 None => json!({ "cancelled": false }),
             })),
+            "get_report" | "get_actions" | "get_console_logs" | "get_network_requests" | "get_network_request" | "get_user_steps" | "get_report_chapters" | "list_screens" | "get_screen_at" | "add_comment" => {
+                self.read(name, args).await.map(Out::Json)
+            }
             _ => Err(format!("Unknown tool {name}")),
+        }
+    }
+
+    async fn read(&self, name: &str, args: &Value) -> Result<Value, String> {
+        let config = auth::resolve_config(env).await.unwrap_or_default();
+        let reader = report::Reader::new(args["url"].as_str().unwrap_or_default(), &config)?;
+        let limit = args["limit"].as_u64().map_or(100, |limit| limit as usize);
+        let search = args["search"].as_str();
+        match name {
+            "get_report" => reader.report().await,
+            "get_actions" => reader.actions(limit).await,
+            "get_console_logs" => reader.console_logs(args["level"].as_str(), search, limit).await,
+            "get_network_requests" => reader.network(args["failedOnly"] == true, search, limit).await,
+            "get_network_request" => reader.request(args["requestId"].as_str().unwrap_or_default()).await,
+            "get_user_steps" => reader.steps().await,
+            "get_report_chapters" => reader.chapters().await,
+            "list_screens" => reader.screens().await,
+            "get_screen_at" => reader.screen_at(args["atMs"].as_i64().unwrap_or(0)).await,
+            _ => reader.comment(args["body"].as_str().unwrap_or_default(), args["offsetMs"].as_i64()).await,
         }
     }
 
@@ -558,7 +601,11 @@ mod tests {
         let mut mcp = Mcp::default();
         let list = mcp.handle(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await.unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
-        assert_eq!(names, ["login", "start_session", "navigate", "click", "fill", "press", "select", "snapshot", "screenshot", "expect", "note", "finish", "cancel"]);
+        assert_eq!(names, [
+            "login", "start_session", "navigate", "click", "fill", "press", "select", "snapshot", "screenshot", "expect", "note", "finish", "cancel",
+            "get_report", "get_actions", "get_console_logs", "get_network_requests", "get_network_request",
+            "get_user_steps", "get_report_chapters", "list_screens", "get_screen_at", "add_comment",
+        ]);
         let init = mcp.handle(json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } })).await.unwrap();
         assert_eq!((init["result"]["protocolVersion"].as_str(), init["result"]["serverInfo"]["name"].as_str()), (Some("2025-06-18"), Some("zapp-playwright")));
         assert!(mcp.handle(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).await.is_none());
