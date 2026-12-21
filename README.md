@@ -137,6 +137,7 @@ Linux x64 and arm64, Windows x64), published as optional npm packages per platfo
 | `get_report_chapters` | `{ url }` | The timeline split at each navigation and error (needs a sign-in) |
 | `list_screens` | `{ url }` | The screen snapshots: time, reason, page url and title (needs a sign-in) |
 | `get_screen_at` | `{ url, atMs }` | What was on screen at a time, as a text outline (needs a sign-in) |
+| `get_frame` | `{ url, atMs }` | A picture of the recording at a time (video frame, or the screenshot of a screenshot report). Needs `ffmpeg` on this machine; a private report needs a sign-in and a Zapp server that gives agents the recording link |
 | `add_comment` | `{ url, body, offsetMs? }` | Comments on the report; the sign-in must allow writing |
 
 These tools read a report from its share link (`https://<host>/app/s/<id>`, with `#share=<token>` for a link-only

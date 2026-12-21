@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process'
+
 const ANONYMOUS_PAGE = 250
 const HOSTED_PAGE = 100
 const MAX_PAGES = 40
@@ -39,6 +41,48 @@ const trimBody = (body) => {
   return text.length > BODY_CHARS ? { ...body, value: `${text.slice(0, BODY_CHARS)}… (trimmed)` } : body
 }
 
+const FRAME_WIDTH = 1280
+const FRAME_TIMEOUT_MS = 60_000
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024
+
+export function ffmpegArgs(url, seconds) {
+  const { protocol } = new URL(url)
+  if (protocol !== 'https:' && protocol !== 'http:') throw new Error('The recording must be an http(s) URL.')
+  return [
+    '-v', 'error', '-protocol_whitelist', 'https,http,tls,tcp,crypto', '-ss', String(seconds), '-i', url,
+    '-frames:v', '1', '-vf', `scale='min(${FRAME_WIDTH},iw)':-2`, '-f', 'image2pipe', '-vcodec', 'png', '-',
+  ]
+}
+
+export function extractFrame(url, seconds) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('ffmpeg', ffmpegArgs(url, seconds), { stdio: ['ignore', 'pipe', 'pipe'] })
+    const out = []
+    const errors = []
+    const timer = setTimeout(() => child.kill('SIGKILL'), FRAME_TIMEOUT_MS)
+    child.stdout.on('data', (chunk) => out.push(chunk))
+    child.stderr.on('data', (chunk) => errors.push(chunk))
+    child.on('error', (error) => {
+      clearTimeout(timer)
+      reject(new Error(error.code === 'ENOENT' ? 'ffmpeg was not found. Ask the user to install it (for example `brew install ffmpeg`), then try again.' : error.message))
+    })
+    child.on('close', () => {
+      clearTimeout(timer)
+      const image = Buffer.concat(out)
+      if (image.length) return resolve(image.toString('base64'))
+      reject(new Error(`No frame could be read at that time: ${Buffer.concat(errors).toString().trim().split('\n').pop() || 'ffmpeg gave nothing'}`))
+    })
+  })
+}
+
+async function fetchImage(url, fetchImpl) {
+  const response = await fetchImpl(url, { redirect: 'error' })
+  if (!response.ok) throw new Error(`The image could not be loaded (HTTP ${response.status}).`)
+  const bytes = Buffer.from(await response.arrayBuffer())
+  if (bytes.length > MAX_IMAGE_BYTES) throw new Error('The image is too large to return.')
+  return { image: bytes.toString('base64'), mimeType: response.headers.get('content-type')?.split(';')[0] || 'image/png' }
+}
+
 function anonymousSource({ origin, id, shareToken }, fetchImpl) {
   const get = async (path) => {
     const headers = { Accept: 'application/json' }
@@ -62,6 +106,10 @@ function anonymousSource({ origin, id, shareToken }, fetchImpl) {
     },
     page: ({ category, text, cursor }) => get(`/events${query({ category, search: text, limit: ANONYMOUS_PAGE, cursor })}`),
     request: (requestId) => get(`/network/${encodeURIComponent(requestId.includes(':') ? requestId : `${id}:${requestId}`)}`),
+    async media() {
+      const report = await get('')
+      return { url: report.attachmentUrl, contentType: report.captureContentType, type: report.attachmentType, preRollMs: report.preRollMs ?? 0 }
+    },
     steps: needsSignIn, chapters: needsSignIn, screens: needsSignIn, screenAt: needsSignIn, comment: needsSignIn,
   }
 }
@@ -89,6 +137,11 @@ function hostedSource({ id }, { origin, token }, fetchImpl) {
     chapters: () => call('get_report_chapters'),
     screens: () => call('list_screens'),
     screenAt: (atMs) => call('get_screen_at', { atMs }),
+    async media() {
+      const report = await call('get_report')
+      if (!report.videoUrl) throw new Error('This Zapp server does not give agents the recording yet. It needs an update.')
+      return { url: report.videoUrl, contentType: report.captureContentType, type: report.attachmentType, preRollMs: report.preRollMs ?? 0 }
+    },
     comment: ({ body, offsetMs }) => call('add_comment', { body, ...(offsetMs === undefined ? {} : { offsetMs }) }),
   }
 }
@@ -117,7 +170,7 @@ export function openReport(url, config, fetchImpl = fetch) {
   return {
     signedIn: sameServer,
     async report() {
-      const { summary, ...report } = await source.report()
+      const { summary, videoUrl: _video, ...report } = await source.report()
       return {
         ...report,
         diagnosis: summary && {
@@ -155,6 +208,11 @@ export function openReport(url, config, fetchImpl = fetch) {
     chapters: () => source.chapters(),
     screens: () => source.screens(),
     screenAt: ({ atMs }) => source.screenAt(atMs),
+    async frame({ atMs }) {
+      const media = await source.media()
+      if (media.type !== 'video') return fetchImage(media.url, fetchImpl)
+      return { image: await extractFrame(media.url, Math.max(0, atMs - media.preRollMs) / 1000), mimeType: 'image/png' }
+    },
     comment: (input) => source.comment(input),
   }
 }

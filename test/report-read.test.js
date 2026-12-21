@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { isFailedRequest, openReport, parseReportLink } from '../src/report-read.js'
+import { ffmpegArgs, isFailedRequest, openReport, parseReportLink } from '../src/report-read.js'
 
 test('a report link gives the origin, the id and the share token', () => {
   assert.deepEqual(parseReportLink('https://7rfq6.usezapp.app/app/s/4BVXW3FJA5CB21ANC347Z9MQ45'), {
@@ -23,6 +23,14 @@ test('only report links on https (or localhost) are read', () => {
   assert.throws(() => parseReportLink('http://zapp.test/s/ABC'), /https/)
   assert.throws(() => parseReportLink('file:///etc/passwd'), /https/)
   assert.throws(() => parseReportLink('https://zapp.test/app/reports'), /not a Zapp report link/)
+})
+
+test('ffmpeg only opens http(s) and seeks before it reads', () => {
+  const args = ffmpegArgs('https://media.test/v.webm?sig=1', 12.5)
+  assert.deepEqual(args.slice(args.indexOf('-protocol_whitelist'), args.indexOf('-protocol_whitelist') + 2), ['-protocol_whitelist', 'https,http,tls,tcp,crypto'])
+  assert.ok(args.indexOf('-ss') < args.indexOf('-i'))
+  assert.equal(args[args.indexOf('-ss') + 1], '12.5')
+  assert.throws(() => ffmpegArgs('file:///etc/passwd', 0), /http\(s\)/)
 })
 
 test('a request that got a 2xx or 3xx answer is not a failure, even when it was cancelled', () => {

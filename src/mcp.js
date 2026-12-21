@@ -168,6 +168,11 @@ const TOOLS = {
     schema: { type: 'object', required: ['url', 'atMs'], properties: { url: string, atMs: { type: 'number' } } },
     run: async ({ url, atMs }, ctx) => (await ctx.reader(url)).screenAt({ atMs }),
   },
+  get_frame: {
+    description: 'A picture of the recording of a report at a time (atMs, milliseconds on its timeline, as in the other tools): the video frame, or the screenshot for a screenshot report. Needs ffmpeg on this machine for videos. Private reports need a sign-in.',
+    schema: { type: 'object', required: ['url', 'atMs'], properties: { url: string, atMs: { type: 'number' } } },
+    run: async ({ url, atMs }, ctx) => (await ctx.reader(url)).frame({ atMs }),
+  },
   add_comment: {
     description: 'Comment on a report, optionally pinned to a time (offsetMs, milliseconds on its timeline). Workspace members only, and the sign-in must allow writing; with a read-only sign-in Zapp answers that a token with write access is needed.',
     schema: { type: 'object', required: ['url', 'body'], properties: { url: string, body: string, offsetMs: { type: 'number' } } },
@@ -419,7 +424,7 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, la
     if (problem) return { ...text(`Invalid arguments for ${name}: ${problem}`), isError: true }
     try {
       const result = await tool.run(args, ctx)
-      return result?.image ? { content: [{ type: 'image', data: result.image, mimeType: 'image/png' }] } : text(result)
+      return result?.image ? { content: [{ type: 'image', data: result.image, mimeType: result.mimeType ?? 'image/png' }] } : text(result)
     } catch (error) {
       return { ...text(error.message), isError: true }
     }

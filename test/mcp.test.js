@@ -17,7 +17,7 @@ test('tools/list names every tool with a schema', async () => {
   assert.deepEqual(response.result.tools.map((tool) => tool.name), [
     'login', 'start_session', 'navigate', 'click', 'fill', 'press', 'select', 'snapshot', 'screenshot', 'expect', 'note', 'finish', 'cancel',
     'get_report', 'get_actions', 'get_console_logs', 'get_network_requests', 'get_network_request',
-    'get_user_steps', 'get_report_chapters', 'list_screens', 'get_screen_at', 'add_comment',
+    'get_user_steps', 'get_report_chapters', 'list_screens', 'get_screen_at', 'get_frame', 'add_comment',
   ])
   assert.ok(response.result.tools.every((tool) => tool.description && tool.inputSchema.type === 'object'))
 })
@@ -202,5 +202,5 @@ test('the stdio server answers one JSON message per line', async () => {
   const byId = (id) => lines.find((line) => line.id === id)
   assert.equal(byId(1).result.serverInfo.name, 'zapp-playwright')
   assert.equal(byId(null).error.code, -32700)
-  assert.equal(byId(2).result.tools.length, 23)
+  assert.equal(byId(2).result.tools.length, 24)
 })

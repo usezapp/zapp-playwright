@@ -39,7 +39,8 @@ failure with its link.
 Given a Zapp report link, do not open a browser. Call `get_report({ url })` first, then `get_console_logs`,
 `get_network_requests` (with `failedOnly`) and `get_network_request` for headers and bodies, and `get_actions` for the
 steps. Public and link-shared reports need no sign-in; for a private report, or for `get_user_steps`,
-`get_report_chapters`, `list_screens` and `get_screen_at`, call `login` first.
+`get_report_chapters`, `list_screens` and `get_screen_at`, call `login` first. `get_frame({ url, atMs })` shows the
+recording at a time (use the times from the other tools); it needs `ffmpeg` on the user's machine.
 
 ## Without the MCP tools: a Playwright spec
 

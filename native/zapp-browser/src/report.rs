@@ -79,6 +79,34 @@ fn query(params: &[(&str, Option<String>)]) -> String {
     if query.is_empty() { query } else { format!("?{query}") }
 }
 
+pub fn ffmpeg_args(url: &str, seconds: f64) -> Result<Vec<String>, String> {
+    let parsed = Url::parse(url).map_err(|_| "The recording URL is not valid.".to_owned())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("The recording must be an http(s) URL.".to_owned());
+    }
+    Ok(["-v", "error", "-protocol_whitelist", "https,http,tls,tcp,crypto", "-ss", &seconds.to_string(), "-i", url, "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-f", "image2pipe", "-vcodec", "png", "-"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect())
+}
+
+async fn extract_frame(url: &str, seconds: f64) -> Result<Vec<u8>, String> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        tokio::process::Command::new("ffmpeg").args(ffmpeg_args(url, seconds)?).stdin(std::process::Stdio::null()).kill_on_drop(true).output(),
+    )
+    .await
+    .map_err(|_| "ffmpeg took too long to read the recording.".to_owned())?
+    .map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound { "ffmpeg was not found. Ask the user to install it (for example `brew install ffmpeg`), then try again.".to_owned() } else { error.to_string() }
+    })?;
+    if output.stdout.is_empty() {
+        let last = String::from_utf8_lossy(&output.stderr).trim().lines().last().unwrap_or("ffmpeg gave nothing").to_owned();
+        return Err(format!("No frame could be read at that time: {last}"));
+    }
+    Ok(output.stdout)
+}
+
 pub struct Reader {
     client: Client,
     link: Link,
@@ -280,6 +308,24 @@ impl Reader {
         self.call("get_screen_at", json!({ "atMs": at_ms })).await
     }
 
+    pub async fn frame(&self, at_ms: i64) -> Result<String, String> {
+        use base64::Engine;
+        let report = if self.hosted() {
+            let report = self.call("get_report", json!({})).await?;
+            if report["videoUrl"].is_null() {
+                return Err("This Zapp server does not give agents the recording yet. It needs an update.".to_owned());
+            }
+            json!({ "url": report["videoUrl"], "type": report["attachmentType"], "preRollMs": report["preRollMs"] })
+        } else {
+            let report = self.get("").await?;
+            json!({ "url": report["attachmentUrl"], "type": report["attachmentType"], "preRollMs": report["preRollMs"] })
+        };
+        let url = report["url"].as_str().unwrap_or_default();
+        let seconds = if report["type"] == "video" { (at_ms - report["preRollMs"].as_i64().unwrap_or(0)).max(0) as f64 / 1000.0 } else { 0.0 };
+        let png = extract_frame(url, seconds).await?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(png))
+    }
+
     pub async fn comment(&self, body: &str, offset_ms: Option<i64>) -> Result<Value, String> {
         let mut args = json!({ "body": body });
         if let Some(offset) = offset_ms {
@@ -309,6 +355,16 @@ mod tests {
         assert!(parse_link("http://zapp.test/s/ABC").unwrap_err().contains("https"));
         assert!(parse_link("file:///etc/passwd").unwrap_err().contains("https"));
         assert!(parse_link("https://zapp.test/app/reports").unwrap_err().contains("not a Zapp report link"));
+    }
+
+    #[test]
+    fn ffmpeg_only_opens_http_and_seeks_before_it_reads() {
+        let args = ffmpeg_args("https://media.test/v.webm?sig=1", 12.5).unwrap();
+        let at = |flag: &str| args.iter().position(|arg| arg == flag).unwrap();
+        assert_eq!(args[at("-protocol_whitelist") + 1], "https,http,tls,tcp,crypto");
+        assert!(at("-ss") < at("-i"));
+        assert_eq!(args[at("-ss") + 1], "12.5");
+        assert!(ffmpeg_args("file:///etc/passwd", 0.0).unwrap_err().contains("http(s)"));
     }
 
     #[test]

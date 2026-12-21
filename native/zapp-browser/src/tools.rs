@@ -83,6 +83,8 @@ fn tools() -> Vec<(&'static str, &'static str, Value)> {
             json!({ "type": "object", "required": ["url"], "properties": { "url": string } })),
         ("get_screen_at", "What was on screen at a time of a report (atMs, milliseconds on its timeline): the latest snapshot at or before it, with the page url, viewport, scroll position and a text outline of the page. Needs a sign-in.",
             json!({ "type": "object", "required": ["url", "atMs"], "properties": { "url": string, "atMs": { "type": "number" } } })),
+        ("get_frame", "A picture of the recording of a report at a time (atMs, milliseconds on its timeline, as in the other tools): the video frame, or the screenshot for a screenshot report. Needs ffmpeg on this machine for videos. Private reports need a sign-in.",
+            json!({ "type": "object", "required": ["url", "atMs"], "properties": { "url": string, "atMs": { "type": "number" } } })),
         ("add_comment", "Comment on a report, optionally pinned to a time (offsetMs, milliseconds on its timeline). Workspace members only, and the sign-in must allow writing; with a read-only sign-in Zapp answers that a token with write access is needed.",
             json!({ "type": "object", "required": ["url", "body"], "properties": { "url": string, "body": string, "offsetMs": { "type": "number" } } })),
     ]
@@ -286,6 +288,11 @@ impl Mcp {
                 }
                 None => json!({ "cancelled": false }),
             })),
+            "get_frame" => {
+                let config = auth::resolve_config(env).await.unwrap_or_default();
+                let reader = report::Reader::new(args["url"].as_str().unwrap_or_default(), &config)?;
+                reader.frame(args["atMs"].as_i64().unwrap_or(0)).await.map(Out::Image)
+            }
             "get_report" | "get_actions" | "get_console_logs" | "get_network_requests" | "get_network_request" | "get_user_steps" | "get_report_chapters" | "list_screens" | "get_screen_at" | "add_comment" => {
                 self.read(name, args).await.map(Out::Json)
             }
@@ -604,7 +611,7 @@ mod tests {
         assert_eq!(names, [
             "login", "start_session", "navigate", "click", "fill", "press", "select", "snapshot", "screenshot", "expect", "note", "finish", "cancel",
             "get_report", "get_actions", "get_console_logs", "get_network_requests", "get_network_request",
-            "get_user_steps", "get_report_chapters", "list_screens", "get_screen_at", "add_comment",
+            "get_user_steps", "get_report_chapters", "list_screens", "get_screen_at", "get_frame", "add_comment",
         ]);
         let init = mcp.handle(json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } })).await.unwrap();
         assert_eq!((init["result"]["protocolVersion"].as_str(), init["result"]["serverInfo"]["name"].as_str()), (Some("2025-06-18"), Some("zapp-playwright")));

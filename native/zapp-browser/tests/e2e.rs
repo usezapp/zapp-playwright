@@ -136,7 +136,7 @@ fn a_session_against_the_example_app_records_steps_and_uploads_once() {
 
     let mut client = spawn_client(&zapp.origin);
 
-    assert_eq!(client.request("tools/list", json!({}))["result"]["tools"].as_array().unwrap().len(), 23);
+    assert_eq!(client.request("tools/list", json!({}))["result"]["tools"].as_array().unwrap().len(), 24);
     let (error, started) = client.call("start_session", json!({ "url": base, "title": "Orders load" }));
     assert!(!error, "{started}");
     assert_eq!(started["started"], true);
