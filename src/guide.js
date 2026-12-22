@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
 import { cleanText } from './clean.js'
-import { call } from './reporter.js'
+import { call, putArtifact } from './reporter.js'
 
 export const MAX_STEPS = 100
 const TITLE = 200
@@ -45,17 +45,6 @@ export function noteSteps(shots) {
     if (shot.mark) step.mark = shot.mark
     return step
   })
-}
-
-async function putArtifact(config, id, kind, target, body, contentType) {
-  if (target?.method === 'PUT' && /^https:\/\//.test(target.url ?? '')) {
-    try {
-      const response = await fetch(target.url, { method: 'PUT', headers: target.headers ?? { 'Content-Type': contentType }, body })
-      if (response.ok) return
-    } catch {
-    }
-  }
-  await call(config, `/api/v1/captures/${id}/upload/${kind}`, { method: 'PUT', headers: { 'Content-Type': contentType }, body })
 }
 
 export async function uploadGuide(config, { title, description, environment, shots, events, durationMs }) {

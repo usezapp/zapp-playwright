@@ -64,6 +64,9 @@ fn uuid() -> String {
 pub struct Upload {
     key: String,
     id: Option<String>,
+    /// The presigned targets of the draft, kept for a retry.
+    capture: Value,
+    debugger: Value,
     ready_to_finalize: bool,
 }
 
@@ -72,6 +75,8 @@ impl Default for Upload {
         Self {
             key: uuid(),
             id: None,
+            capture: Value::Null,
+            debugger: Value::Null,
             ready_to_finalize: false,
         }
     }
@@ -117,20 +122,15 @@ pub async fn publish(
             .as_str()
             .ok_or("upload-sessions: no bugReportId in the response")?;
         upload.id = Some(url::form_urlencoded::byte_serialize(id.as_bytes()).collect());
+        upload.capture = draft["captureUpload"].clone();
+        upload.debugger = draft["debuggerUpload"].clone();
     }
     let id = upload
         .id
         .as_deref()
         .ok_or("The report draft was not created.")?;
     if !upload.ready_to_finalize {
-        api.call(
-            Method::PUT,
-            &format!("/api/v1/captures/{id}/upload/capture"),
-            "video/webm",
-            report.video,
-            None,
-        )
-        .await?;
+        put_artifact(&api, id, "capture", &upload.capture, report.video, "video/webm").await?;
         let mut payload = json!({ "events": report.events });
         let rounded = report.duration_ms.round();
         if rounded > 0.0 {
@@ -140,14 +140,7 @@ pub async fn publish(
         gzip.write_all(payload.to_string().as_bytes())
             .map_err(|e| e.to_string())?;
         let gzipped = gzip.finish().map_err(|e| e.to_string())?;
-        api.call(
-            Method::PUT,
-            &format!("/api/v1/captures/{id}/upload/debugger"),
-            json_type,
-            gzipped,
-            None,
-        )
-        .await?;
+        put_artifact(&api, id, "debugger", &upload.debugger, gzipped, json_type).await?;
         upload.ready_to_finalize = true;
     }
     let published = api

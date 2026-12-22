@@ -99,6 +99,19 @@ export async function call(config, path, init) {
   return response.status === 204 ? null : response.json()
 }
 
+// Straight to the bucket with the presigned URL the server issued, so nothing large passes through the server. If the
+// bucket cannot be reached or refuses (an expired URL), it goes through the server instead.
+export async function putArtifact(config, id, kind, target, body, contentType) {
+  if (target?.method === 'PUT' && /^https:\/\//.test(target.url ?? '')) {
+    try {
+      const response = await fetch(target.url, { method: 'PUT', headers: target.headers ?? { 'Content-Type': contentType }, body })
+      if (response.ok) return
+    } catch {
+    }
+  }
+  await call(config, `/api/v1/captures/${id}/upload/${kind}`, { method: 'PUT', headers: { 'Content-Type': contentType }, body })
+}
+
 // The capture flow the extension uses: draft, upload the video and the debugger events, then publish.
 export async function upload(config, { title, description, environment, video, events, durationMs }) {
   const draft = await call(config, '/api/v1/captures/upload-sessions', {
@@ -110,13 +123,11 @@ export async function upload(config, { title, description, environment, video, e
     }),
   })
   const id = encodeURIComponent(draft.bugReportId)
-  await call(config, `/api/v1/captures/${id}/upload/capture`, {
-    method: 'PUT', headers: { 'Content-Type': 'video/webm' }, body: video,
-  })
-  await call(config, `/api/v1/captures/${id}/upload/debugger`, {
-    method: 'PUT', headers: { 'Content-Type': 'application/json' },
-    body: gzipSync(JSON.stringify({ events, durationMs: Math.round(durationMs) || undefined })),
-  })
+  await putArtifact(config, id, 'capture', draft.captureUpload, video, 'video/webm')
+  await putArtifact(
+    config, id, 'debugger', draft.debuggerUpload,
+    gzipSync(JSON.stringify({ events, durationMs: Math.round(durationMs) || undefined })), 'application/json',
+  )
   const published = await call(config, `/api/v1/captures/${id}/finalize`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ debuggerContentEncoding: 'gzip' }),
