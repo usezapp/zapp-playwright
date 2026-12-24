@@ -117,7 +117,26 @@ export async function discover(origin) {
   for (const key of ['authorization_endpoint', 'token_endpoint']) {
     if (!meta[key]) throw new Error(`OAuth discovery at ${origin}: ${key} is missing`)
   }
+  for (const key of ['issuer', 'authorization_endpoint', 'token_endpoint', 'registration_endpoint']) {
+    if (meta[key]) trustedOrigin(origin, meta[key])
+  }
   return meta
+}
+
+// Zapp cloud and staging answer on an API host and name their web host. Any other server may only name itself:
+// the sign-in is sent to the server, so one that names another site's sign-in would receive that account's token.
+const PAIRS = {
+  'https://app.usezapp.app': ['https://usezapp.app'],
+  'https://api.usezapp.app': ['https://usezapp.app', 'https://app.usezapp.app'],
+  'https://api.7rfq6.usezapp.app': ['https://7rfq6.usezapp.app'],
+}
+const isLoopback = (url) => ['localhost', '127.0.0.1'].includes(url.hostname)
+
+export function trustedOrigin(server, value) {
+  const base = new URL(server)
+  const target = new URL(value)
+  if (base.origin === target.origin || (isLoopback(base) && isLoopback(target)) || PAIRS[base.origin]?.includes(target.origin)) return value
+  throw new Error(`${base.origin} sends sign-in to ${target.origin}, which is not its own address.`)
 }
 
 export const serverBase = (value) => {
@@ -145,9 +164,15 @@ function stored(origin, tokens, previous = {}) {
 
 // Login
 
+// No shell: `cmd /c start` would run whatever follows an unescaped metacharacter in a server-provided link.
+export function browserCommand(url, platform = process.platform) {
+  if (!/^https?:$/.test(new URL(url).protocol)) throw new Error('Only http(s) links are opened in the browser.')
+  return platform === 'darwin' ? ['open', url]
+    : platform === 'win32' ? ['rundll32', 'url.dll,FileProtocolHandler', url] : ['xdg-open', url]
+}
+
 function openBrowser(url) {
-  const [command, ...args] = process.platform === 'darwin' ? ['open', url]
-    : process.platform === 'win32' ? ['cmd', '/c', 'start', '', url.replace(/&/g, '^&')] : ['xdg-open', url]
+  const [command, ...args] = browserCommand(url)
   spawn(command, args, { stdio: 'ignore', detached: true }).on('error', () => {}).unref()
 }
 
@@ -214,7 +239,7 @@ function extensionLoopback(state, timeoutMs) {
 
 async function loginThroughWeb(base, { workspace, open, choose, log, timeoutMs }) {
   const config = await readJson(await fetch(serverPath(base, '/api/v1/config'), { redirect: 'error' }), 'Zapp server config')
-  const web = serverBase(config.webOrigin)
+  const web = trustedOrigin(base, serverBase(config.webOrigin))
   const state = randomString(16)
   const receiver = extensionLoopback(state, timeoutMs)
   try {

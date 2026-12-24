@@ -197,7 +197,7 @@ pub const SNAPSHOT_JS: &str = r#"(() => {
   }
   walk(document.body, 0)
   const testIds = [...document.querySelectorAll('[data-testid]')].slice(0, 60).map((el) => ({
-    testId: el.getAttribute('data-testid'), tag: el.tagName.toLowerCase(), text: (el.innerText || el.value || '').trim().slice(0, 60),
+    testId: el.getAttribute('data-testid'), tag: el.tagName.toLowerCase(), text: (el.innerText || (el.type === 'password' ? '' : el.value) || '').trim().slice(0, 60),
   }))
   return { tree: lines, testIds, title: document.title }
 })()"#;

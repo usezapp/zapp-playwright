@@ -13,6 +13,19 @@ const isLoopbackUri = (value) => {
   } catch { return false }
 }
 
+// Who a token belongs to: one sign-in through this server, kept across refreshes. Zapp has no "who am I" for access
+// tokens, so a token that was not issued here is its own owner.
+export function grants() {
+  const owners = new Map()
+  const owner = (token) => owners.get(token) ?? token
+  const bind = (previous, tokens) => {
+    const id = owners.get(previous) ?? randomString(16)
+    owners.delete(previous)
+    for (const token of [tokens.access_token, tokens.refresh_token]) if (token) owners.set(token, id)
+  }
+  return { owner, bind }
+}
+
 export async function startHttp({ port = DEFAULT_PORT, url = DEFAULT_URL, workspace = process.env.ZAPP_WORKSPACE, log = console.error } = {}) {
   const base = serverBase(url)
   const upstream = await discover(new URL(base).origin)
@@ -21,8 +34,18 @@ export async function startHttp({ port = DEFAULT_PORT, url = DEFAULT_URL, worksp
   const codes = new Map()
   const verified = new Map()
   let zappClient
-  let latest
-  const mcp = createMcp({ getConfig: async () => latest ?? {} })
+  const { owner, bind } = grants()
+  // One MCP server (one browser session, one set of credentials) per owner: callers never see each other's.
+  const servers = new Map()
+  const serverFor = (id) => {
+    let entry = servers.get(id)
+    if (!entry) {
+      entry = {}
+      entry.mcp = createMcp({ getConfig: async () => entry.config })
+      servers.set(id, entry)
+    }
+    return entry
+  }
   let origin
 
   const text = (response, status, body, headers = {}) => { response.writeHead(status, { 'Cache-Control': 'no-store', ...headers }).end(body) }
@@ -126,7 +149,9 @@ export async function startHttp({ port = DEFAULT_PORT, url = DEFAULT_URL, worksp
       try {
         if (params.get('grant_type') === 'refresh_token') {
           if (!zappClient) return oauthError(response, 'invalid_grant', 'The server restarted: sign in again.')
-          return json(response, 200, await tokenRequest(upstream.token_endpoint, { grant_type: 'refresh_token', refresh_token: params.get('refresh_token'), client_id: zappClient }))
+          const renewed = await tokenRequest(upstream.token_endpoint, { grant_type: 'refresh_token', refresh_token: params.get('refresh_token'), client_id: zappClient })
+          bind(params.get('refresh_token'), renewed)
+          return json(response, 200, renewed)
         }
         expire(codes)
         const entry = codes.get(params.get('code'))
@@ -135,6 +160,7 @@ export async function startHttp({ port = DEFAULT_PORT, url = DEFAULT_URL, worksp
         if (params.get('grant_type') !== 'authorization_code' || !entry || entry.clientId !== params.get('client_id') || entry.redirect !== params.get('redirect_uri') || entry.challenge !== challenge) {
           return oauthError(response, 'invalid_grant', 'The code is invalid, used or expired.')
         }
+        bind(undefined, entry.tokens)
         return json(response, 200, { ...entry.tokens, token_type: 'Bearer' })
       } catch (error) {
         return oauthError(response, error.status === 400 ? 'invalid_grant' : 'server_error', error.message)
@@ -158,10 +184,11 @@ export async function startHttp({ port = DEFAULT_PORT, url = DEFAULT_URL, worksp
           return text(response, 502, error.message)
         }
       }
-      latest = { url: base, token, workspace: known.workspace }
+      const session = serverFor(owner(token))
+      session.config = { url: base, token, workspace: known.workspace }
       let message
       try { message = JSON.parse(await readBody(request)) } catch { return json(response, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) }
-      const reply = await mcp.handle(message)
+      const reply = await session.mcp.handle(message)
       return reply ? json(response, 200, reply) : text(response, 202, '')
     },
   }
@@ -184,5 +211,5 @@ export async function startHttp({ port = DEFAULT_PORT, url = DEFAULT_URL, worksp
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve) })
   origin = `http://127.0.0.1:${server.address().port}`
   log(`zapp-playwright MCP on ${origin}/mcp (sign-in through ${base})`)
-  return { origin, close: async () => { server.close(); server.closeAllConnections(); await mcp.close() } }
+  return { origin, close: async () => { server.close(); server.closeAllConnections(); await Promise.all([...servers.values()].map((entry) => entry.mcp.close())) } }
 }

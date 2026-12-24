@@ -8,13 +8,32 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)authorization|cookie|password|passwd|token|secret|api[-_ ]?key|credential|session[-_ ]?id").unwrap()
+    // `pass`, `pwd`, `cvv` and `ssn` count only as whole names, so `passed` and `bypass` stay.
+    Regex::new(r"(?i)authorization|cookie|password|passwd|passphrase|token|secret|api[-_ ]?key|credential|session[-_ ]?id|(^|[-_.\[\] ])(pass|pwd|cvv|ssn)($|[-_.\[\] ])").unwrap()
 });
+// Tokens carried in the path: recognisable ones, and long values after a segment that says what they are.
+static PATH_TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(z[skr]_|eyJ[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}$)").unwrap());
+static PATH_PARENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(token|tokens|reset|reset-password|invite|invitations|verify|magic|magic-link|confirm|activate)$").unwrap());
+// `pass` only with `=`: "PASS: 3 tests" is a result, not a password.
+static PASS_PAIR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\b(pass)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)"#).unwrap());
+
+fn clean_path(path: &str) -> String {
+    let mut previous = "";
+    let segments: Vec<&str> = path
+        .split('/')
+        .map(|segment| {
+            let token = PATH_TOKEN.is_match(segment) || (segment.len() >= 16 && PATH_PARENT.is_match(previous));
+            previous = segment;
+            if token { "[REDACTED]" } else { segment }
+        })
+        .collect();
+    segments.join("/")
+}
 static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new("\x1b\\[[0-9;]*m").unwrap());
 static BEARER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\b(?:Bearer|Basic)\s+[^\s,;"']+"#).unwrap());
 static URLS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s"']+"#).unwrap());
 static PAIR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(authorization|cookie|password|passwd|token|secret|api[-_ ]?key)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)"#).unwrap()
+    Regex::new(r#"(?i)\b(authorization|cookie|password|passwd|passphrase|pwd|cvv|ssn|token|secret|api[-_ ]?key)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)"#).unwrap()
 });
 
 fn take(text: &str, max: usize) -> String {
@@ -29,6 +48,8 @@ pub fn clean_url(value: &str) -> Option<String> {
     let _ = url.set_username("");
     let _ = url.set_password(None);
     url.set_fragment(None);
+    let path = clean_path(url.path());
+    url.set_path(&path);
     let pairs: Vec<(String, String)> = url
         .query_pairs()
         .map(|(name, value)| {
@@ -49,7 +70,8 @@ pub fn clean_text(value: &str, max: usize) -> String {
     let text = ANSI.replace_all(&text, "");
     let text = BEARER.replace_all(&text, "[REDACTED]");
     let text = URLS.replace_all(&text, |caps: &Captures| clean_url(&caps[0]).unwrap_or_else(|| "[URL omitted]".to_owned()));
-    PAIR.replace_all(&text, "$1=[REDACTED]").into_owned()
+    let text = PAIR.replace_all(&text, "$1=[REDACTED]");
+    PASS_PAIR.replace_all(&text, "$1=[REDACTED]").into_owned()
 }
 
 fn clean_json(value: &Value, depth: usize) -> Value {
@@ -138,6 +160,16 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    #[test]
+    fn short_private_names_match_whole_and_path_tokens_are_hidden() {
+        let cleaned = body(Some(r#"{"pass":"a","user_pwd":"b","cvv":"c","ssn.last":"d","passphrase":"e","passed":3,"bypass":"x","className":"y"}"#), false);
+        assert_eq!(cleaned["value"], json!({ "pass": "[REDACTED]", "user_pwd": "[REDACTED]", "cvv": "[REDACTED]", "ssn.last": "[REDACTED]", "passphrase": "[REDACTED]", "passed": 3, "bypass": "x", "className": "y" }));
+        assert_eq!(clean_text("pwd: abc pass=def passed=3 PASS: ok", 100), "pwd=[REDACTED] pass=[REDACTED] passed=3 PASS: ok");
+        assert_eq!(clean_url("https://a.test/reset-password/0123456789abcdef?x=1").as_deref(), Some("https://a.test/reset-password/[REDACTED]?x=1"));
+        assert_eq!(clean_url("https://a.test/x/zk_abc/eyJhbGciOi.eyJzdWIiOi.c2lnbmF0dXJl").as_deref(), Some("https://a.test/x/[REDACTED]/[REDACTED]"));
+        assert_eq!(clean_url("https://a.test/invite/short/token/list").as_deref(), Some("https://a.test/invite/short/token/list"));
+    }
 
     #[test]
     fn urls_lose_credentials_fragment_and_private_query_values() {

@@ -1,7 +1,14 @@
 // Redaction before anything leaves the machine. Mirrors the Zapp extension (apps/extension/diagnostics.js);
 // the server scrubs again when it normalizes the upload.
 
-const PRIVATE = /authorization|cookie|password|passwd|token|secret|api[-_ ]?key|credential|session[-_ ]?id/i
+// `pass`, `pwd`, `cvv` and `ssn` count only as whole names, so `passed` and `bypass` stay.
+const PRIVATE = /authorization|cookie|password|passwd|passphrase|token|secret|api[-_ ]?key|credential|session[-_ ]?id|(^|[-_.[\] ])(pass|pwd|cvv|ssn)($|[-_.[\] ])/i
+// Tokens carried in the path: recognisable ones, and long values after a segment that says what they are.
+const PATH_TOKEN = /^(z[skr]_|eyJ[\w-]{2,}\.[\w-]{2,}\.[\w-]{2,}$)/
+const PATH_PARENT = /^(token|tokens|reset|reset-password|invite|invitations|verify|magic|magic-link|confirm|activate)$/i
+
+const cleanPath = (path) => path.split('/').map((segment, index, all) =>
+  PATH_TOKEN.test(segment) || (segment.length >= 16 && PATH_PARENT.test(all[index - 1])) ? '[REDACTED]' : segment).join('/')
 
 export function cleanUrl(value) {
   try {
@@ -10,6 +17,7 @@ export function cleanUrl(value) {
     url.username = ''
     url.password = ''
     url.hash = ''
+    url.pathname = cleanPath(url.pathname)
     const query = Array.from(url.searchParams, ([name, value]) => [name, PRIVATE.test(name) ? '[REDACTED]' : value])
     url.search = new URLSearchParams(query).toString()
     return url.href.slice(0, 4096)
@@ -24,7 +32,9 @@ export function cleanText(value, max = 1024) {
     .replace(/\x1b\[[0-9;]*m/g, '')
     .replace(/\b(?:Bearer|Basic)\s+[^\s,;"']+/gi, '[REDACTED]')
     .replace(/https?:\/\/[^\s"']+/gi, (url) => cleanUrl(url) ?? '[URL omitted]')
-    .replace(/\b(authorization|cookie|password|passwd|token|secret|api[-_ ]?key)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1=[REDACTED]')
+    .replace(/\b(authorization|cookie|password|passwd|passphrase|pwd|cvv|ssn|token|secret|api[-_ ]?key)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1=[REDACTED]')
+    // `pass` only with `=`: "PASS: 3 tests" is a result, not a password.
+    .replace(/\b(pass)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1=[REDACTED]')
 }
 
 function cleanJson(value, depth = 0) {

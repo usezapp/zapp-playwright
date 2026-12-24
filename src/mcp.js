@@ -86,12 +86,18 @@ const TOOLS = {
     schema: { type: 'object', properties: {} },
     run: async (_args, ctx) => {
       const { page } = ctx.session()
-      const lines = (await page.locator('body').ariaSnapshot()).split('\n')
+      // The tree shows what is typed into fields: passwords are taken out of it before it is cut to size.
+      const passwords = await page.locator('input[type=password]').evaluateAll((inputs) => inputs.map((input) => input.value))
+      let aria = await page.locator('body').ariaSnapshot()
+      for (const value of passwords.flatMap((text) => [text, text.replace(/\s+/g, ' ').trim()])) {
+        if (value) aria = aria.replaceAll(JSON.stringify(value).slice(1, -1), '[REDACTED]').replaceAll(value, '[REDACTED]')
+      }
+      const lines = aria.split('\n')
       let tree = lines.slice(0, SNAPSHOT_LINES).join('\n')
       const cut = lines.length > SNAPSHOT_LINES || tree.length > SNAPSHOT_CHARS
       tree = tree.slice(0, SNAPSHOT_CHARS) + (cut ? '\n… (trimmed)' : '')
       const testIds = await page.evaluate(() => [...document.querySelectorAll('[data-testid]')].slice(0, 60).map((element) => ({
-        testId: element.getAttribute('data-testid'), tag: element.tagName.toLowerCase(), text: (element.innerText || element.value || '').trim().slice(0, 60),
+        testId: element.getAttribute('data-testid'), tag: element.tagName.toLowerCase(), text: (element.innerText || (element.type === 'password' ? '' : element.value) || '').trim().slice(0, 60),
       })))
       return { url: cleanUrl(page.url()), title: await page.title(), tree, testIds }
     },
