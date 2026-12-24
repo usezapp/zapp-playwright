@@ -401,6 +401,8 @@ export async function fresh() {
       throw new Error(`Your Zapp session expired. ${LOGIN_HINT} again.`)
     }
     try {
+      // A login saved before this check may name another site; the refresh token must not go there.
+      trustedOrigin(current.origin, current.token_endpoint)
       const tokens = await tokenRequest(current.token_endpoint, {
         grant_type: 'refresh_token', refresh_token: current.refresh_token, client_id: current.clients[current.origin],
       })
