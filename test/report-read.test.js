@@ -4,7 +4,7 @@ import { ffmpegArgs, isFailedRequest, openReport, parseReportLink } from '../src
 
 test('a report link gives the origin, the id and the share token', () => {
   assert.deepEqual(parseReportLink('https://7rfq6.usezapp.app/app/s/4BVXW3FJA5CB21ANC347Z9MQ45'), {
-    origin: 'https://7rfq6.usezapp.app', id: '4BVXW3FJA5CB21ANC347Z9MQ45', shareToken: undefined,
+    origin: 'https://7rfq6.usezapp.app', base: 'https://7rfq6.usezapp.app/app', id: '4BVXW3FJA5CB21ANC347Z9MQ45', shareToken: undefined,
   })
   assert.equal(parseReportLink('https://zapp.test/s/ABC123/#share=tok').shareToken, 'tok')
   assert.equal(parseReportLink('http://localhost:3000/app/s/ABC').origin, 'http://localhost:3000')
@@ -39,4 +39,18 @@ test('a request that got a 2xx or 3xx answer is not a failure, even when it was 
   assert.equal(isFailedRequest({ failed: true }), true)
   assert.equal(isFailedRequest({ status: 404 }), true)
   assert.equal(isFailedRequest({ status: 500, failed: true }), true)
+})
+
+test('a report is read from the path its link is under, signed in or not', async () => {
+  const asked = async (link, config) => {
+    const urls = []
+    const answer = { id: 'ABC', items: [], result: { structuredContent: { id: 'ABC' } } }
+    await openReport(link, config, async (url) => { urls.push(url); return Response.json(answer) }).report()
+    return urls[0]
+  }
+  const signedIn = { url: 'https://zapp.test/app', token: 'zk_secret' }
+  assert.equal(await asked('https://zapp.test/app/s/ABC', signedIn), 'https://zapp.test/app/mcp')
+  assert.equal(await asked('https://zapp.test/app/s/ABC', null), 'https://zapp.test/app/api/v1/reports/ABC')
+  assert.equal(await asked('https://zapp.test/s/ABC', { ...signedIn, url: 'https://zapp.test' }), 'https://zapp.test/mcp')
+  assert.equal(await asked('https://zapp.test/s/ABC', null), 'https://zapp.test/api/v1/reports/ABC')
 })

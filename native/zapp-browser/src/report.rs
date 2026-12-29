@@ -17,6 +17,7 @@ const SIGN_IN: &str = "This needs a sign-in. Call login (or run `bunx @usezapp/p
 #[derive(Debug, PartialEq)]
 pub struct Link {
     pub origin: String,
+    pub base: String,
     pub id: String,
     pub share_token: Option<String>,
 }
@@ -27,18 +28,18 @@ pub fn parse_link(value: &str) -> Result<Link, String> {
     if url.scheme() != "https" && !(url.scheme() == "http" && local) {
         return Err("A report link must be an https URL.".to_owned());
     }
-    let id = url
+    let (prefix, id) = url
         .path()
         .trim_end_matches('/')
         .rsplit_once("/s/")
-        .map(|(_, id)| id)
-        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()))
+        .filter(|(_, id)| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()))
         .ok_or("This is not a Zapp report link; it should end in /s/<id>.")?;
     let share_token = url
         .fragment()
         .and_then(|fragment| url::form_urlencoded::parse(fragment.as_bytes()).find(|(key, _)| key == "share").map(|(_, token)| token.into_owned()))
         .filter(|token| !token.is_empty());
-    Ok(Link { origin: url.origin().ascii_serialization(), id: id.to_owned(), share_token })
+    let origin = url.origin().ascii_serialization();
+    Ok(Link { base: format!("{origin}{prefix}"), origin, id: id.to_owned(), share_token })
 }
 
 pub fn is_failed_request(data: &Value) -> bool {
@@ -131,7 +132,7 @@ impl Reader {
     }
 
     async fn get(&self, path: &str) -> Result<Value, String> {
-        let url = format!("{}/api/v1/reports/{}{path}", self.link.origin, self.link.id);
+        let url = format!("{}/api/v1/reports/{}{path}", self.link.base, self.link.id);
         let mut request = self.client.get(url).header("Accept", "application/json");
         if let Some(share) = &self.link.share_token {
             request = request.header("X-Zapp-Share-Token", share);
@@ -152,7 +153,7 @@ impl Reader {
         }
         let response = self
             .client
-            .post(format!("{}/mcp", self.link.origin))
+            .post(format!("{}/mcp", self.link.base))
             .bearer_auth(token)
             .header("Accept", "application/json")
             .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } }))
@@ -343,10 +344,11 @@ mod tests {
     fn a_report_link_gives_the_origin_the_id_and_the_share_token() {
         assert_eq!(
             parse_link("https://7rfq6.usezapp.app/app/s/4BVXW3FJA5CB21ANC347Z9MQ45").unwrap(),
-            Link { origin: "https://7rfq6.usezapp.app".into(), id: "4BVXW3FJA5CB21ANC347Z9MQ45".into(), share_token: None }
+            Link { origin: "https://7rfq6.usezapp.app".into(), base: "https://7rfq6.usezapp.app/app".into(), id: "4BVXW3FJA5CB21ANC347Z9MQ45".into(), share_token: None }
         );
         assert_eq!(parse_link("https://zapp.test/s/ABC123/#share=tok").unwrap().share_token.as_deref(), Some("tok"));
         assert_eq!(parse_link("http://localhost:3000/app/s/ABC").unwrap().origin, "http://localhost:3000");
+        assert_eq!(parse_link("https://zapp.test/s/ABC").unwrap().base, "https://zapp.test");
     }
 
     #[test]
@@ -382,5 +384,17 @@ mod tests {
         assert!(Reader::new("https://zapp.test/app/s/ABC", &config("https://zapp.test/app")).unwrap().hosted());
         assert!(!Reader::new("https://elsewhere.test/app/s/ABC", &config("https://zapp.test/app")).unwrap().hosted());
         assert!(!Reader::new("https://zapp.test/app/s/ABC", &Config::default()).unwrap().hosted());
+    }
+
+    #[tokio::test]
+    async fn a_report_is_read_from_the_path_its_link_is_under() {
+        let fake = crate::fake::Fake::start(|_| crate::fake::ok(r#"{"result":{"structuredContent":{"id":"ABC"}}}"#));
+        let signed_in = Config { url: Some(format!("{}/app", fake.origin)), token: Some("zk_secret".into()), workspace: None };
+        for (link, config) in [("/app/s/ABC", &signed_in), ("/app/s/ABC", &Config::default()), ("/s/ABC", &signed_in)] {
+            let reader = Reader::new(&format!("{}{link}", fake.origin), config).unwrap();
+            if reader.hosted() { reader.call("get_report", json!({})).await.unwrap() } else { reader.get("").await.unwrap() };
+        }
+        let paths: Vec<String> = fake.seen().into_iter().map(|request| request.path).collect();
+        assert_eq!(paths, ["/app/mcp", "/app/api/v1/reports/ABC", "/mcp"]);
     }
 }

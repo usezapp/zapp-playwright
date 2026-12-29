@@ -16,7 +16,7 @@ export function parseReportLink(value) {
   const match = url.pathname.match(/\/s\/([A-Za-z0-9]+)\/?$/)
   if (!match) throw new Error('This is not a Zapp report link; it should end in /s/<id>.')
   const shareToken = new URLSearchParams(url.hash.replace(/^#/, '')).get('share') || undefined
-  return { origin: url.origin, id: match[1], shareToken }
+  return { origin: url.origin, base: `${url.origin}${url.pathname.slice(0, match.index)}`, id: match[1], shareToken }
 }
 
 export const isFailedRequest = (data) => {
@@ -83,11 +83,11 @@ async function fetchImage(url, fetchImpl) {
   return { image: bytes.toString('base64'), mimeType: response.headers.get('content-type')?.split(';')[0] || 'image/png' }
 }
 
-function anonymousSource({ origin, id, shareToken }, fetchImpl) {
+function anonymousSource({ base, id, shareToken }, fetchImpl) {
   const get = async (path) => {
     const headers = { Accept: 'application/json' }
     if (shareToken) headers['X-Zapp-Share-Token'] = shareToken
-    const response = await fetchImpl(`${origin}/api/v1/reports/${encodeURIComponent(id)}${path}`, { headers, redirect: 'error' })
+    const response = await fetchImpl(`${base}/api/v1/reports/${encodeURIComponent(id)}${path}`, { headers, redirect: 'error' })
     if (response.status === 401 || response.status === 403 || response.status === 404) throw new Error(PRIVATE)
     if (!response.ok) throw new Error(`The report API answered HTTP ${response.status}.`)
     return response.json()
@@ -114,9 +114,9 @@ function anonymousSource({ origin, id, shareToken }, fetchImpl) {
   }
 }
 
-function hostedSource({ id }, { origin, token }, fetchImpl) {
+function hostedSource({ base, id }, token, fetchImpl) {
   const call = async (name, args = {}) => {
-    const response = await fetchImpl(`${origin}/mcp`, {
+    const response = await fetchImpl(`${base}/mcp`, {
       method: 'POST', redirect: 'error',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { reportId: id, ...args } } }),
@@ -150,7 +150,7 @@ export function openReport(url, config, fetchImpl = fetch) {
   const link = parseReportLink(url)
   let sameServer = false
   try { sameServer = Boolean(config?.token) && new URL(config.url).origin === link.origin } catch { /* no usable sign-in */ }
-  const source = sameServer ? hostedSource(link, { origin: link.origin, token: config.token }, fetchImpl) : anonymousSource(link, fetchImpl)
+  const source = sameServer ? hostedSource(link, config.token, fetchImpl) : anonymousSource(link, fetchImpl)
 
   async function scan({ category, text, keep, limit }) {
     const items = []
