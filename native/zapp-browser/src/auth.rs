@@ -193,7 +193,7 @@ pub async fn resolve_config(env: impl Fn(&str) -> Option<String>) -> Result<Conf
     }
     let Some(credentials) = fresh().await? else { return Ok(Config { url, workspace, token: None }) };
     let origin = credentials["origin"].as_str().unwrap_or_default().to_owned();
-    if url.as_deref().is_some_and(|url| origin_of(url).as_deref() != Some(origin.as_str())) {
+    if url.as_deref().is_some_and(|url| origin_of(url) != origin_of(&origin)) {
         return Ok(Config { url, workspace, token: None });
     }
     Ok(Config {
@@ -245,6 +245,10 @@ pub mod tests {
         assert_eq!(resolve_config(from_env).await.unwrap(), Config { url: Some("https://other.test".into()), token: Some("zk_env".into()), workspace: Some("w2".into()) });
         let other_origin = |key: &str| (key == "ZAPP_URL").then(|| "https://other.test".to_owned());
         assert_eq!(resolve_config(other_origin).await.unwrap().token, None, "the stored token never goes to another server");
+        save(&stored("https://z.test/app", now_ms() + 3_600_000)).unwrap();
+        let same_server = |key: &str| (key == "ZAPP_URL").then(|| "https://z.test/app".to_owned());
+        let config = resolve_config(same_server).await.unwrap();
+        assert_eq!((config.url.as_deref(), config.token.as_deref()), (Some("https://z.test/app"), Some("zk_stored")));
         assert!(Config::default().require().unwrap_err().contains("Run `npx @usezapp/playwright login` first"));
         let _ = fs::remove_dir_all(dir);
     }

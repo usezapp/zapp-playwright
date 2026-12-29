@@ -25,7 +25,7 @@ struct Api<'a> {
 
 impl Api<'_> {
     async fn call(&self, method: Method, path: &str, content_type: &str, body: Vec<u8>, idempotency: Option<String>) -> Result<Value, String> {
-        let url = url::Url::parse(self.url).and_then(|base| base.join(path)).map_err(|e| format!("{path}: {e}"))?;
+        let url = url::Url::parse(&format!("{}{path}", self.url.trim_end_matches('/'))).map_err(|e| format!("{path}: {e}"))?;
         let mut request = self
             .client
             .request(method, url)
@@ -273,6 +273,20 @@ mod tests {
 
     use super::*;
     use crate::fake::{Fake, ok};
+
+    #[tokio::test]
+    async fn an_upload_keeps_the_path_of_the_server_address() {
+        let fake = Fake::start(|request| match request.path.as_str() {
+            "/app/api/v1/captures/upload-sessions" => ok(r#"{"bugReportId":"r1"}"#),
+            "/app/api/v1/captures/r1/finalize" => ok(r#"{"shareUrl":"https://zapp.test/app/s/r1"}"#),
+            path if path.starts_with("/app/") => (204, String::new()),
+            _ => (404, String::new()),
+        });
+        for base in ["/app", "/app/"] {
+            let report = Report { title: "PASS".into(), description: String::new(), environment: json!({}), video: b"webm".to_vec(), events: Vec::new(), duration_ms: 1.0 };
+            assert_eq!(upload(&format!("{}{base}", fake.origin), "zk_test", "w1", report).await.unwrap(), "https://zapp.test/app/s/r1");
+        }
+    }
 
     #[tokio::test]
     async fn upload_drafts_sends_the_video_and_gzipped_events_then_publishes() {
