@@ -1,0 +1,10 @@
+[
+  { "name": "a long pause between two actions is cut up to the lead-in", "shown": [[0, 2000], [9000, 11000]], "requests": [], "cuts": [[2000, 8700]], "shifts": [[1500, 1500], [5000, 2000], [9000, 2300], [11000, 4300]] },
+  { "name": "a short pause stays", "shown": [[0, 2000], [3200, 4000]], "requests": [], "cuts": [], "shifts": [[3200, 3200]] },
+  { "name": "loading that began before the hold ended stays in the video", "shown": [[0, 2000], [9000, 11000]], "requests": [[1000, 4000, "Fetch"]], "cuts": [[5300, 8700]], "shifts": [[5000, 5000], [9000, 5600]] },
+  { "name": "a request that follows a load is kept too", "shown": [[0, 2000], [20000, 21000]], "requests": [[1000, 2000, "Document"], [3100, 1900, "XHR"]], "cuts": [[5300, 19700]], "shifts": [[20000, 5600]] },
+  { "name": "a request that never ends keeps ten seconds from its start", "shown": [[0, 2000], [30000, 31000]], "requests": [[1000, null, "Fetch"]], "cuts": [[11300, 29700]], "shifts": [[30000, 11600]] },
+  { "name": "a request left behind by the next page does not hold the video", "shown": [[0, 2000], [9000, 11000]], "requests": [[500, null, "Fetch"], [1000, 200, "Document"]], "cuts": [[2000, 8700]], "shifts": [[9000, 2300]] },
+  { "name": "images and requests made while idle do not hold the video", "shown": [[0, 2000], [9000, 11000]], "requests": [[1000, 4000, "Image"], [5000, 1000, "Fetch"]], "cuts": [[2000, 8700]], "shifts": [[5000, 2000]] },
+  { "name": "two pauses add up", "shown": [[0, 1000], [5000, 6000], [10000, 11000]], "requests": [], "cuts": [[1000, 4700], [6000, 9700]], "shifts": [[5000, 1300], [10000, 2600]] }
+]

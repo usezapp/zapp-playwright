@@ -99,9 +99,9 @@ SIGTERM, SIGHUP) reach the native server, which closes Chrome and ffmpeg and rem
   install hint if `ffmpeg` is not on the PATH.
 - Reads the same `~/.config/zapp/credentials.json` as the CLI, refreshes tokens under the same lock file, and
   never sends the token to another origin. `ZAPP_URL`, `ZAPP_TOKEN` and `ZAPP_WORKSPACE` still override.
-- Differences from the Node server: no click and fill markers in the video; roles and accessible names follow the
-  common ARIA rules in a compact form (case-insensitive substring match); `selector` is CSS only; `snapshot` is its
-  own compact tree, not Playwright's; `press` shortcuts with Control or Meta only send the key events.
+- Differences from the Node server: roles and accessible names follow the common ARIA rules in a compact form
+  (case-insensitive substring match); `selector` is CSS only; `snapshot` is its own compact tree, not Playwright's;
+  `press` shortcuts with Control or Meta only send the key events.
 
 Build it (needs a Rust toolchain; there is no release pipeline yet):
 
@@ -150,8 +150,16 @@ interactive `login` asks for read access only.
 `target` is exactly one of `{ role, name? }`, `{ testId }`, `{ label }`, `{ text }`, `{ selector }`. One session
 runs at a time. `start_session` and `navigate` accept only `http(s)` URLs (and `about:blank`). `url` in `expect` matches when the page URL contains the string.
 
-The video shows what is on screen: password fields show dots, but other typed text is visible. Do not type real
-secrets into a session.
+The video is paced for a person to watch. A cursor moves to each target, typing is drawn letter by letter (the real
+`fill` still happens once), `note` is shown as a caption, each `expect` shows its result on the page, and the video
+ends with a pass or fail card. This makes each step take a few seconds longer.
+
+`finish` cuts the time when nothing was happening between two tool calls, and moves the event times to match. Time
+spent waiting for a page or a request stays, up to 10 seconds. The report description says how much was cut. Cutting
+needs a full `ffmpeg` on the PATH; without it, the Node server uploads the video uncut and says so in the description.
+
+The video shows what is on screen: password fields show dots, but other typed text and notes are visible. Do not type
+real secrets into a session.
 
 For an E2E session in the native MCP server, pass `saveTest: true` to `finish` to attach the browser steps
 and assertions to the report. Check `testCase.status` in the response. If a temporary error returns

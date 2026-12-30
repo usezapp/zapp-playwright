@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -40,10 +40,12 @@ use crate::{
     guide::{Note, Shot},
     clean::{self, clean_headers, clean_text, clean_url},
     locator::{RESOLVE_JS, SNAPSHOT_JS, describe_target},
+    pace::{Pace, trim_idle},
 };
 
 const MAX_EVENTS: usize = 6000;
 const MAX_BODY_READS: usize = 50;
+const BROWSER_BARS: u32 = 200;
 pub const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 pub const EXPECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MARK: &str = "[data-zapp-target=\"1\"]";
@@ -465,6 +467,8 @@ pub struct Session {
     pub guide: bool,
     pub shots: Vec<Shot>,
     pub pending: Option<Note>,
+    pub pace: Option<Pace>,
+    video_from: Arc<OnceLock<u64>>,
     browser: Browser,
     attached: bool,
     tasks: Vec<JoinHandle<()>>,
@@ -491,7 +495,7 @@ impl Session {
             }
             None => {
                 let executable = find_chrome(choice.download).await?;
-                let mut config = BrowserConfig::builder().chrome_executable(executable).user_data_dir(dir.join("profile")).window_size(width, height).viewport(size());
+                let mut config = BrowserConfig::builder().chrome_executable(executable).user_data_dir(dir.join("profile")).window_size(width, height + BROWSER_BARS).viewport(size());
                 if std::env::var_os("ZAPP_HEADED").is_some_and(|value| !value.is_empty()) {
                     config = config.with_head();
                 }
@@ -508,7 +512,7 @@ impl Session {
         if guide {
             return Ok(Session {
                 title, viewport, video_path: dir.join("zapp.webm"), dir, page, rec, asserts: (0, 0), filled: HashSet::new(), stopped: None,
-                guide, shots: Vec::new(), pending: None, browser, attached, tasks, ffmpeg: None,
+                guide, shots: Vec::new(), pending: None, pace: None, video_from: Arc::default(), browser, attached, tasks, ffmpeg: None,
                 ffmpeg_in: Arc::default(), last_frame: Arc::default(),
             });
         }
@@ -520,8 +524,8 @@ impl Session {
         let log = std::fs::File::create(&log_path).map_err(err)?;
         let mut ffmpeg = tokio::process::Command::new("ffmpeg")
             .args(["-loglevel", "error", "-y", "-f", "image2pipe", "-use_wallclock_as_timestamps", "1", "-c:v", "mjpeg", "-i", "-"])
-            .args(["-vf", &format!("scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,pad=ceil(iw/2)*2:ceil(ih/2)*2"), "-c:v", "vp8", "-b:v", "1500k", "-qmin", "0", "-qmax", "50", "-crf", "8"])
-            .args(["-deadline", "realtime", "-speed", "8"])
+            .args(["-vf", &format!("crop='min(iw,{width})':'min(ih,{height})':0:0,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,pad=ceil(iw/2)*2:ceil(ih/2)*2"), "-c:v", "vp8", "-b:v", "1500k", "-qmin", "0", "-qmax", "50", "-crf", "8"])
+            .args(["-deadline", "realtime", "-speed", "8", "-threads", "2"])
             .arg(&video_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -540,10 +544,13 @@ impl Session {
         let last_frame: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
         let mut frames = page.event_listener::<EventScreencastFrame>().await.map_err(err)?;
         let (ack, sink, keep) = (page.clone(), ffmpeg_in.clone(), last_frame.clone());
+        let video_from: Arc<OnceLock<u64>> = Arc::default();
+        let (first, clock) = (video_from.clone(), rec.clone());
         tasks.push(tokio::spawn(async move {
             while let Some(frame) = frames.next().await {
                 let data: &str = frame.data.as_ref();
                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
+                    first.get_or_init(|| clock.offset());
                     if let Some(stdin) = sink.lock().await.as_mut() {
                         let _ = stdin.write_all(&bytes).await;
                     }
@@ -553,13 +560,15 @@ impl Session {
                 let _ = ack.execute(ScreencastFrameAckParams::new(frame.session_id)).await;
             }
         }));
-        page.execute(StartScreencastParams::builder().format(StartScreencastFormat::Jpeg).quality(80).max_width(width as i64).max_height(height as i64).build())
+        page.execute(StartScreencastParams::builder().format(StartScreencastFormat::Jpeg).quality(80).max_width(width as i64).max_height((height + BROWSER_BARS) as i64).build())
             .await
             .map_err(err)?;
+        let (pace, redraw) = Pace::new(page.clone(), rec.clone(), viewport).await?;
+        tasks.push(redraw);
 
         Ok(Session {
             title, viewport, dir, video_path, page, rec, asserts: (0, 0), filled: HashSet::new(), stopped: None,
-            guide, shots: Vec::new(), pending: None, browser, attached, tasks, ffmpeg: Some(ffmpeg), ffmpeg_in, last_frame,
+            guide, shots: Vec::new(), pending: None, pace: Some(pace), video_from, browser, attached, tasks, ffmpeg: Some(ffmpeg), ffmpeg_in, last_frame,
         })
     }
 
@@ -588,8 +597,9 @@ impl Session {
         self.rec.settle().await;
         let url = self.page.url().await.ok().flatten().and_then(|url| clean_url(&url));
         // Taken once here, so a retried `finish` reports the same values.
-        let (captured_at, timezone) = environment_bits(&self.page, self.rec.started_at_ms).await;
-        let (events, warnings, duration_ms) = {
+        let video_from = self.video_from.get().copied().unwrap_or(0);
+        let (captured_at, timezone) = environment_bits(&self.page, self.rec.started_at_ms + video_from).await;
+        let (mut events, mut warnings, mut duration_ms) = {
             let mut inner = self.rec.inner.lock().unwrap();
             let incomplete: Vec<(String, Pending)> = inner.requests.drain().collect();
             drop(inner);
@@ -637,6 +647,9 @@ impl Session {
             let why = std::fs::read_to_string(self.dir.join("ffmpeg.log")).unwrap_or_default();
             return Err(format!("The video could not be encoded: ffmpeg produced no output (no frames were captured). {}", why.trim()));
         }
+        if let Some(pace) = &self.pace {
+            trim_idle(&self.video_path, video_from, &pace.shown, &mut events, &mut duration_ms, &mut warnings).await;
+        }
         self.stopped = Some(Recording { captured_at, timezone, duration_ms, url, events, warnings });
         Ok(())
     }
@@ -680,6 +693,16 @@ async fn mark(page: &Page, target: &Value, timeout: Duration) -> Result<(), Stri
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+pub async fn locate(page: &Page, target: &Value, timeout: Duration) -> Result<Option<Value>, String> {
+    mark(page, target, timeout).await?;
+    let area = async {
+        let element = page.find_element(MARK).await?;
+        element.scroll_into_view().await?;
+        element.bounding_box().await
+    };
+    Ok(area.await.ok().map(|area| json!({ "x": area.x, "y": area.y, "width": area.width, "height": area.height })))
 }
 
 async fn run_js(page: &Page, script: String) -> Result<(), String> {

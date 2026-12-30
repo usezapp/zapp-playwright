@@ -13,8 +13,8 @@ one timeline. A reviewer opens the link and watches it.
 Use this path when the tools `start_session`, `click`, `expect`, `finish` and the others are available.
 
 1. Start the app, then `start_session({ url, title })`. The title says what is being proven.
-2. Before each step that is not obvious, `note({ text })` with the reason. Then act:
-   `navigate`, `click`, `fill`, `press`, `select`.
+2. Before each step that is not obvious, `note({ text })` with the reason. It is shown as a caption in the video, so
+   keep it to one short sentence. Then act: `navigate`, `click`, `fill`, `press`, `select`.
 3. Pick targets cheaply. Prefer `{ testId }` from the source you changed (add a `data-testid` if the element has
    none), then `{ role, name }` with the exact label from the source. Call `snapshot()` only when you cannot tell
    the target from the source; it returns a trimmed tree. Do not take screenshots unless the tree is not enough.

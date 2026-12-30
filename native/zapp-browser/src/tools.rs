@@ -7,6 +7,7 @@ use crate::{
     clean::{clean_text, clean_url, first_lines, redact_filled},
     guide,
     locator::{check_target, check_url, describe_target},
+    pace::{HOLD_ACTION, Show, check_text},
     report,
     session::{self, Expectation, Session, err},
     upload::{self, Report},
@@ -241,7 +242,7 @@ impl Mcp {
                 check_url(&url)?;
                 let page = self.session()?.page.clone();
                 let title = guide::page_title(&url);
-                self.guided(title, None, true, &format!("goto {url}"), async move {
+                self.guided(title, None, true, Show::Nothing, &format!("goto {url}"), async move {
                     page.goto(url.as_str()).await.map_err(err)?;
                     Ok(url_result(&page).await)
                 })
@@ -254,7 +255,7 @@ impl Mcp {
                 let page = self.session()?.page.clone();
                 let title = guide::step_title("Click", &target, None);
                 let at = target.clone();
-                self.guided(title, Some(&at), false, &label, async move { session::click(&page, &target).await.map(|()| json!({ "clicked": true })) }).await.map(Out::Json)
+                self.guided(title, Some(&at), false, Show::Click, &label, async move { session::click(&page, &target).await.map(|()| json!({ "clicked": true })) }).await.map(Out::Json)
             }
             "fill" => {
                 let (target, value) = (args["target"].clone(), string("value"));
@@ -263,7 +264,7 @@ impl Mcp {
                 let typed = value.clone();
                 let title = guide::step_title("Type in", &target, None);
                 let at = target.clone();
-                let result = self.guided(title, Some(&at), false, &label, async move { session::fill(&page, &target, &typed).await.map(|()| json!({ "filled": true })) }).await?;
+                let result = self.guided(title, Some(&at), false, Show::Type(value.clone()), &label, async move { session::fill(&page, &target, &typed).await.map(|()| json!({ "filled": true })) }).await?;
                 if !value.is_empty() {
                     self.session()?.filled.insert(value);
                 }
@@ -273,7 +274,7 @@ impl Mcp {
                 let key = string("key");
                 let page = self.session()?.page.clone();
                 let pressed = key.clone();
-                self.guided(format!("Press {key}"), None, true, &format!("press {key}"), async move { session::press(&page, &pressed).await.map(|()| json!({ "pressed": pressed })) }).await.map(Out::Json)
+                self.guided(format!("Press {key}"), None, true, Show::Label(key.clone()), &format!("press {key}"), async move { session::press(&page, &pressed).await.map(|()| json!({ "pressed": pressed })) }).await.map(Out::Json)
             }
             "select" => {
                 let (target, value) = (args["target"].clone(), string("value"));
@@ -281,10 +282,20 @@ impl Mcp {
                 let page = self.session()?.page.clone();
                 let title = guide::step_title("Select", &target, Some(&value));
                 let at = target.clone();
-                self.guided(title, Some(&at), false, &label, async move { session::select(&page, &target, &value).await.map(|()| json!({ "selected": value })) }).await.map(Out::Json)
+                self.guided(title, Some(&at), false, Show::Label(value.clone()), &label, async move { session::select(&page, &target, &value).await.map(|()| json!({ "selected": value })) }).await.map(Out::Json)
             }
             "snapshot" => session::snapshot(&self.session()?.page).await.map(Out::Json),
-            "screenshot" => session::screenshot(&self.session()?.page).await.map(Out::Image),
+            "screenshot" => {
+                let session = self.session()?;
+                if let Some(pace) = &session.pace {
+                    pace.visible(false).await;
+                }
+                let image = session::screenshot(&session.page).await;
+                if let Some(pace) = &session.pace {
+                    pace.visible(true).await;
+                }
+                image.map(Out::Image)
+            }
             "expect" => self.expect(args).await.map(Out::Json),
             "note" => {
                 let (text, title) = (string("text"), args["title"].as_str().map(str::to_owned));
@@ -296,7 +307,14 @@ impl Mcp {
                     session.flush_note();
                     session.pending = Some(guide::Note { title, text: text.clone() });
                 }
+                if let Some(pace) = &mut session.pace {
+                    pace.begin().await;
+                }
                 session.rec.mark(&format!("Note: {text}"), false);
+                if let Some(pace) = &mut session.pace {
+                    let hold = pace.caption(&text).await;
+                    pace.end(hold);
+                }
                 Ok(Out::Json(json!({ "noted": true })))
             }
             "finish" => self.finish(&string("verdict"), &string("summary"), args["saveTest"].as_bool() == Some(true)).await.map(Out::Json),
@@ -412,7 +430,7 @@ impl Mcp {
         self.published = None;
         let page = self.session()?.page.clone();
         let title = guide::page_title(&url);
-        let result = self.guided(title, None, true, &format!("goto {url}"), async move {
+        let result = self.guided(title, None, true, Show::Nothing, &format!("goto {url}"), async move {
             page.goto(url.as_str()).await.map_err(err)?;
             let mut result = url_result(&page).await;
             result["started"] = json!(true);
@@ -425,10 +443,20 @@ impl Mcp {
 
     /// In a guide session an action also becomes a step with a screenshot: taken before a click, fill or select (with
     /// the element's centre as the mark), after a navigation or key press. Elsewhere it is just `step_raw`.
-    async fn guided(&mut self, title: String, target: Option<&Value>, after: bool, label: &str, work: impl Future<Output = Result<Value, String>>) -> Result<Value, String> {
+    async fn guided(&mut self, title: String, target: Option<&Value>, after: bool, show: Show, label: &str, work: impl Future<Output = Result<Value, String>>) -> Result<Value, String> {
         let session = self.session()?;
-        if !session.guide {
-            return self.step_raw(label, work).await;
+        if let Some(pace) = &mut session.pace {
+            pace.begin().await;
+            let presented = pace.present(target, show).await;
+            let result = match presented {
+                Ok(()) => self.step_raw(label, work).await,
+                Err(message) => self.step_raw(label, async { Err(message) }).await,
+            };
+            if let Some(pace) = &mut self.session()?.pace {
+                pace.restore().await;
+                pace.end(HOLD_ACTION);
+            }
+            return result;
         }
         if session.shots.len() >= guide::MAX_STEPS {
             return Err(format!("A guide holds at most {} steps. Call finish.", guide::MAX_STEPS));
@@ -489,6 +517,9 @@ impl Mcp {
             _ => return Err("expect needs exactly one of visible, text, url".to_owned()),
         };
         let session = self.session()?;
+        if let Some(pace) = &mut session.pace {
+            pace.begin().await;
+        }
         let (at, started) = (session.rec.offset(), std::time::Instant::now());
         let outcome = session::expect(&session.page, target, what).await;
         let message = outcome.err().map(|message| first_lines(&message, 3));
@@ -498,6 +529,10 @@ impl Mcp {
             data["message"] = json!(message);
         }
         session.rec.add("action", "action.expect", data, None, at);
+        if let Some(pace) = &mut session.pace {
+            let hold = pace.check(message.is_none(), &check_text(args, message.is_none()), target).await;
+            pace.end(hold);
+        }
         Ok(match message {
             Some(message) => json!({ "pass": false, "message": message }),
             None => json!({ "pass": true }),
@@ -542,7 +577,14 @@ impl Mcp {
             return Err("verdict is required (pass or fail) to finish a proof session.".to_owned());
         }
         if session.stopped.is_none() {
+            if let Some(pace) = &mut session.pace {
+                pace.begin().await;
+            }
             session.rec.mark(&format!("Verdict {}: {summary}", verdict.to_uppercase()), verdict == "fail");
+            if let Some(pace) = &mut session.pace {
+                pace.card(verdict == "pass", &session.title, summary, session.asserts).await;
+                pace.end(0);
+            }
             session.stop().await?;
         }
         let recording = session.stopped.as_ref().ok_or("The session did not stop")?;

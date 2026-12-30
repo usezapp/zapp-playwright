@@ -9,10 +9,10 @@ const MAX_BODY_READS = 50
 // Starts the screencast to `videoPath` and the event capture. `stop()` ends both and returns the recording:
 // { startedAt, durationMs, url, viewport, events, warnings }. `add` and `offset` let the caller put its own
 // events (steps, assertions) on the same clock.
-export async function recordPage(page, browserName, videoPath) {
+export async function recordPage(page, browserName, videoPath, { marks = true } = {}) {
   if (videoPath) await page.screencast.start({ path: videoPath, size: page.viewportSize() ?? undefined })
   const startedAt = Date.now()
-  if (videoPath) await page.screencast.showActions().catch(() => {}) // marks each click and fill in the video
+  if (videoPath && marks) await page.screencast.showActions().catch(() => {}) // marks each click and fill in the video
   const events = []
   const warnings = []
   const offset = () => Date.now() - startedAt

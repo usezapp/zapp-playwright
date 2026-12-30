@@ -8,6 +8,7 @@ mod clean;
 mod fake;
 mod guide;
 mod locator;
+mod pace;
 mod repeat;
 mod report;
 mod session;

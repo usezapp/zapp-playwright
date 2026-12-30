@@ -13,6 +13,7 @@ import { login, requireConfig, resolveConfig } from './auth.js'
 import { cleanText, cleanUrl } from './clean.js'
 import { MAX_STEPS, markFrom, pageTitle, stepTitle, uploadGuide } from './guide.js'
 import { checkTarget, describeTarget, locatorFor } from './locator.js'
+import { checkText, createPace, trimIdle } from './pace.js'
 import { openReport } from './report-read.js'
 import { upload as uploadReport, firstLines, networkSummary } from './reporter.js'
 
@@ -60,26 +61,26 @@ const TOOLS = {
   },
   click: {
     description: 'Click an element.', schema: { type: 'object', required: ['target'], properties: { target } },
-    run: ({ target: where }, ctx) => ctx.act({ title: () => stepTitle('Click', where), where, label: `click ${describeTarget(where)}` }, async (page) => { await locatorFor(page, where).click(); return { clicked: true } }),
+    run: ({ target: where }, ctx) => ctx.act({ title: () => stepTitle('Click', where), where, label: `click ${describeTarget(where)}`, show: (pace, hit) => hit && pace.click() }, async (page, options) => { await locatorFor(page, where).click(options); return { clicked: true } }),
   },
   fill: {
     description: 'Type into an input. The value is not recorded as an event, but it can show in the video (except in password fields) and in request bodies the page sends; request-body fields exactly equal to it are redacted before upload. In a guide the step screenshot is taken before the text is typed, but later screenshots can show the field filled. Do not type real secrets.',
     schema: { type: 'object', required: ['target', 'value'], properties: { target, value: string } },
     // The label has no value on purpose. Password inputs show dots in the video; other fields show the text.
-    run: ({ target: where, value }, ctx) => ctx.act({ title: () => stepTitle('Type in', where), where, label: `fill ${describeTarget(where)} (value not recorded)` }, async (page) => {
-      await locatorFor(page, where).fill(value)
+    run: ({ target: where, value }, ctx) => ctx.act({ title: () => stepTitle('Type in', where), where, label: `fill ${describeTarget(where)} (value not recorded)`, show: (pace, hit) => hit && pace.type(hit, value) }, async (page, options) => {
+      await locatorFor(page, where).fill(value, options)
       if (value) ctx.session().filled.add(value)
       return { filled: true }
     }),
   },
   press: {
     description: 'Press a key, e.g. Enter or Control+A.', schema: { type: 'object', required: ['key'], properties: { key: string } },
-    run: ({ key }, ctx) => ctx.act({ title: () => `Press ${key}`, when: 'after', label: `press ${key}` }, async (page) => { await page.keyboard.press(key); return { pressed: key } }),
+    run: ({ key }, ctx) => ctx.act({ title: () => `Press ${key}`, when: 'after', label: `press ${key}`, show: (pace) => pace.label(key) }, async (page) => { await page.keyboard.press(key); return { pressed: key } }),
   },
   select: {
     description: 'Choose an option (by value or label) in a select.',
     schema: { type: 'object', required: ['target', 'value'], properties: { target, value: string } },
-    run: ({ target: where, value }, ctx) => ctx.act({ title: () => stepTitle('Select', where, value), where, label: `select ${JSON.stringify(value)} in ${describeTarget(where)}` }, async (page) => { await locatorFor(page, where).selectOption(value); return { selected: value } }),
+    run: ({ target: where, value }, ctx) => ctx.act({ title: () => stepTitle('Select', where, value), where, label: `select ${JSON.stringify(value)} in ${describeTarget(where)}`, show: (pace, hit) => hit && pace.label(value, hit.box) }, async (page, options) => { await locatorFor(page, where).selectOption(value, options); return { selected: value } }),
   },
   snapshot: {
     description: 'A compact accessibility tree of the page plus its data-testid elements, to pick targets with. Not recorded.',
@@ -104,7 +105,11 @@ const TOOLS = {
   },
   screenshot: {
     description: 'A PNG screenshot of the page, for when the tree is not enough. Not recorded.', schema: { type: 'object', properties: {} },
-    run: async (_args, ctx) => ({ image: (await ctx.session().page.screenshot()).toString('base64') }),
+    run: async (_args, ctx) => {
+      const { page, pace } = ctx.session()
+      const png = await (pace ? pace.bare(() => page.screenshot()) : page.screenshot())
+      return { image: png.toString('base64') }
+    },
   },
   expect: {
     description: 'Check something and record it as a pass or fail assertion: target visible (true or false), target contains text, or the page url contains a string. Give one of visible, text, url.',
@@ -324,15 +329,15 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, pu
         launched.page.setDefaultTimeout(ACTION_TIMEOUT_MS)
         const { recordPage } = await import('./record.js')
         const videoFile = guide ? null : join(dir, 'zapp.webm')
-        const rec = await recordPage(launched.page, 'chromium', videoFile).catch(async (error) => {
+        const rec = await recordPage(launched.page, 'chromium', videoFile, { marks: false }).catch(async (error) => {
           if (guide || !/ffmpeg/i.test(error.message)) throw error
           await launched.page.screencast.stop().catch(() => {})
           await installBrowser('ffmpeg')
-          return recordPage(launched.page, 'chromium', videoFile)
+          return recordPage(launched.page, 'chromium', videoFile, { marks: false })
         })
         current = {
           ...launched, rec, dir, title, videoPath: videoFile, viewport, asserts: { passed: 0, failed: 0 }, filled: new Set(),
-          guide, shots: [], pending: null,
+          guide, shots: [], pending: null, pace: guide ? null : createPace(launched.page, rec, viewport),
         }
       } catch (error) {
         if (launched) await closeBrowser(launched)
@@ -342,15 +347,30 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, pu
       return ctx.act({ title: () => pageTitle(url), when: 'after', label: `goto ${url}` }, async (page) => { await page.goto(url); return { started: true, url: cleanUrl(page.url()) } })
     },
 
-    async act({ title, where, when = 'before', label }, fn) {
+    async act({ title, where, when = 'before', label, show }, fn) {
       const session = ctx.session()
-      if (!session.guide) return ctx.step('action.api', label, fn)
+      if (!session.guide) return ctx.paced({ where, show, label }, fn)
       if (session.shots.length >= MAX_STEPS) throw new Error(`A guide holds at most ${MAX_STEPS} steps. Call finish.`)
       const before = when === 'before' ? await ctx.capture(where).catch(() => null) : null
       const result = await ctx.step('action.api', label, fn)
       const shot = before ?? await ctx.capture(undefined)
       ctx.addShot({ ...shot, title: title() })
       return { ...result, step: session.shots.length }
+    },
+
+    async paced({ where, show, label }, fn) {
+      const { page, pace } = ctx.session()
+      await pace.begin()
+      try {
+        const started = Date.now()
+        const hit = where ? await pace.point(locatorFor(page, where), ACTION_TIMEOUT_MS) : null
+        const timeout = hit ? ACTION_TIMEOUT_MS : Math.max(1000, ACTION_TIMEOUT_MS - (Date.now() - started))
+        await show?.(pace, hit)
+        return await ctx.step('action.api', label, (current) => fn(current, { timeout }))
+      } finally {
+        await pace.restore()
+        pace.end()
+      }
     },
 
     async capture(where) {
@@ -402,14 +422,18 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, pu
       return { noted: true }
     },
 
-    note({ text, title }) {
+    async note({ text, title }) {
       const session = ctx.session()
       if (session.guide) {
         if (!text.trim()) throw new Error('A note needs some text.')
         ctx.flushNote()
         session.pending = { text, title }
       }
-      return ctx.mark(`Note: ${text}`)
+      if (!session.pace) return ctx.mark(`Note: ${text}`)
+      await session.pace.begin()
+      const noted = ctx.mark(`Note: ${text}`)
+      session.pace.end(await session.pace.caption(text))
+      return noted
     },
 
     async expect({ target: where, visible, text: wanted, url }) {
@@ -422,6 +446,7 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, pu
       } else if (where) throw new Error('expect with url takes no target')
       const label = url !== undefined ? `expect url contains ${JSON.stringify(url)}`
         : visible !== undefined ? `expect ${describeTarget(where)} ${visible ? 'visible' : 'hidden'}` : `expect ${describeTarget(where)} contains ${JSON.stringify(wanted)}`
+      await session.pace?.begin()
       const at = session.rec.offset()
       const started = Date.now()
       const options = { timeout: EXPECT_TIMEOUT_MS }
@@ -437,6 +462,10 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, pu
       session.rec.add('action', 'action.expect', {
         type: 'expect', targetLabel: cleanText(label, 300), durationMs: Date.now() - started, failed: Boolean(message), ...(message ? { message } : {}),
       }, undefined, at)
+      if (session.pace) {
+        const shown = checkText({ target: where, visible, text: wanted, url }, !message)
+        session.pace.end(await session.pace.check(!message, shown, where && locatorFor(session.page, where)))
+      }
       return message ? { pass: false, message } : { pass: true }
     },
 
@@ -447,10 +476,16 @@ export function createMcp({ getConfig = resolveConfig, upload = uploadReport, pu
       const config = requireConfig(await getConfig())
       if (!session.stopped) {
         if (session.guide) ctx.flushNote()
-        else ctx.mark(`Verdict ${verdict.toUpperCase()}: ${summary}`, verdict === 'fail')
+        else {
+          await session.pace.begin()
+          ctx.mark(`Verdict ${verdict.toUpperCase()}: ${summary}`, verdict === 'fail')
+          await session.pace.card({ verdict, title: session.title, summary, asserts: session.asserts })
+          session.pace.end(0)
+        }
         session.recording = await session.rec.stop()
         await closeBrowser(session)
         session.stopped = true
+        if (session.pace) session.recording = await trimIdle(session.videoPath, session.pace.shown, session.recording)
       }
       const { recording } = session
       const events = redactFilled([...recording.events], session.filled).sort((a, b) => a.offsetMs - b.offsetMs)
